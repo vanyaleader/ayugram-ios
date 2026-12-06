@@ -1,0 +1,36 @@
+name: Собрать IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Проверить секреты
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          if [ -z "$TG_API_ID" ] || [ -z "$TG_API_HASH" ]; then
+            echo "::error::Нет секретов TG_API_ID и TG_API_HASH (Settings → Secrets and variables → Actions)"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Собрать (ci.sh)
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: bash ci.sh
+
+      - name: Выложить IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyuPersonal-ipa
+          path: /Users/Shared/artifacts/Telegram.ipa
+          retention-days: 30
+          compression-level: 0
