@@ -1,0 +1,98 @@
+name: Собрать IPA
+
+on:
+  workflow_dispatch:
+
+env:
+  # Версия официального Telegram-iOS, под которую написан ayu.patch (30 ноября 2026, Telegram 13.5)
+  TELEGRAM_COMMIT: 4334a025cfdfcbf10ed5d98d5f07914797e7c19f
+  SOURCE_DIR: /Users/Shared/telegram-ios
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Проверить секреты
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          if [ -z "$TG_API_ID" ] || [ -z "$TG_API_HASH" ]; then
+            echo "::error::Нет секретов TG_API_ID и TG_API_HASH (Settings → Secrets and variables → Actions)"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Освободить место на диске
+        run: |
+          df -h /
+          sudo rm -rf /Users/runner/Library/Android /usr/local/share/dotnet /Users/runner/.dotnet /Users/runner/.ghcup || true
+          xcrun simctl delete all || true
+          df -h /
+
+      - name: Скачать Telegram-iOS
+        run: |
+          sudo mkdir -p /Users/Shared
+          sudo chown "$(whoami)" /Users/Shared
+          git init -q "$SOURCE_DIR"
+          cd "$SOURCE_DIR"
+          git remote add origin https://github.com/TelegramMessenger/Telegram-iOS.git
+          git fetch -q --depth 1 origin "$TELEGRAM_COMMIT"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1 --jobs 8 || git submodule update --init --recursive --jobs 8
+          du -sh "$SOURCE_DIR"
+
+      - name: Наложить ayu.patch
+        run: |
+          cd "$SOURCE_DIR"
+          git apply --verbose "$GITHUB_WORKSPACE/ayu.patch"
+
+      - name: Выбрать Xcode
+        run: |
+          cd "$SOURCE_DIR"
+          XCODE_VERSION=$(python3 -c 'import json;print(json.load(open("versions.json"))["xcode"])')
+          echo "Нужен Xcode $XCODE_VERSION"
+          ls -d /Applications/Xcode*.app
+          sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app/Contents/Developer"
+          xcodebuild -version
+
+      - name: Записать конфигурацию
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          cd "$SOURCE_DIR"
+          python3 - <<'EOF'
+          import json, os
+          config = json.load(open("build-system/appstore-configuration.json"))
+          config["api_id"] = os.environ["TG_API_ID"].strip()
+          config["api_hash"] = os.environ["TG_API_HASH"].strip()
+          json.dump(config, open("build-system/ayu-configuration.json", "w"), indent=2)
+          EOF
+
+      - name: Собрать
+        run: |
+          set -x
+          cd "$SOURCE_DIR"
+          BUILD_NUMBER=$((30000 + ${{ github.run_number }}))
+          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          python3 -u build-system/Make/Make.py \
+            --bazelUserRoot="/private/var/tmp/_bazel_containerhost" \
+            build \
+            --configurationPath="build-system/ayu-configuration.json" \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER" \
+            --outputBuildArtifactsPath=/Users/Shared/artifacts
+          ls -la /Users/Shared/artifacts
+
+      - name: Выложить IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyuPersonal-ipa
+          path: /Users/Shared/artifacts/Telegram.ipa
+          retention-days: 30
+          compression-level: 0
