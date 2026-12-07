@@ -51,6 +51,9 @@ import json, os
 config = json.load(open("build-system/appstore-configuration.json"))
 config["api_id"] = os.environ["TG_API_ID"].strip()
 config["api_hash"] = os.environ["TG_API_HASH"].strip()
+# Бесплатный Apple ID не даёт прав на iCloud и Siri: без них обращение к этим службам роняет приложение
+config["enable_icloud"] = False
+config["enable_siri"] = False
 json.dump(config, open("build-system/ayu-configuration.json", "w"), indent=2)
 EOF
 set -x

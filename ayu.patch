@@ -28,6 +28,28 @@ index 94b898dc..9a379916 100644
      return Signal { subscriber in
          let container = CKContainer.default()
          let publicDatabase = container.database(with: .public)
+diff --git a/submodules/PasscodeCore/Sources/Passcode.swift b/submodules/PasscodeCore/Sources/Passcode.swift
+index 549dd26c..44ecac19 100644
+--- a/submodules/PasscodeCore/Sources/Passcode.swift
++++ b/submodules/PasscodeCore/Sources/Passcode.swift
+@@ -124,7 +124,16 @@ final class PasscodeKeychain: PasscodeStorage {
+             kSecAttrSynchronizable as String: false
+         ]
+         #if !os(macOS)
+-        query[kSecAttrAccessGroup as String] = try account.hasPrefix("biometric.") ? self.environment.privateAccessGroup() : self.environment.sharedAccessGroup()
++        if account.hasPrefix("biometric.") {
++            query[kSecAttrAccessGroup as String] = try self.environment.privateAccessGroup()
++        } else {
++            let group = try self.environment.sharedAccessGroup()
++            // Личная сборка: без App Group (бесплатный Apple ID) такой группы в связке ключей нет —
++            // тогда храним ключ в группе приложения по умолчанию.
++            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil {
++                query[kSecAttrAccessGroup as String] = group
++            }
++        }
+         #endif
+         return query
+     }
 diff --git a/submodules/TelegramCore/Sources/ApiUtils/StoreMessage_Telegram.swift b/submodules/TelegramCore/Sources/ApiUtils/StoreMessage_Telegram.swift
 index 554b7bf6..050e82e3 100644
 --- a/submodules/TelegramCore/Sources/ApiUtils/StoreMessage_Telegram.swift
@@ -41,12 +63,47 @@ index 554b7bf6..050e82e3 100644
                              attributes.append(AutoclearTimeoutMessageAttribute(timeout: expirationTimer, countdownBeginTime: nil))
                              consumableContent = (true, false)
                          }
+diff --git a/submodules/TelegramCore/Sources/Authorization.swift b/submodules/TelegramCore/Sources/Authorization.swift
+index 96c13360..0c65369b 100644
+--- a/submodules/TelegramCore/Sources/Authorization.swift
++++ b/submodules/TelegramCore/Sources/Authorization.swift
+@@ -90,7 +90,7 @@ func storeFutureLoginToken(accountManager: AccountManager<TelegramAccountManager
+         #endif
+         
+         var cloudValue: [Data] = []
+-        if let list = NSUbiquitousKeyValueStore.default.object(forKey: "T_SLTokens") as? [String] {
++        if AyuSettings.iCloudAvailable, let list = NSUbiquitousKeyValueStore.default.object(forKey: "T_SLTokens") as? [String] {
+             cloudValue = list.compactMap { string -> Data? in
+                 guard let stringData = string.data(using: .utf8) else {
+                     return nil
+@@ -108,8 +108,10 @@ func storeFutureLoginToken(accountManager: AccountManager<TelegramAccountManager
+             tokens.removeLast(tokens.count - 20)
+         }
+         
+-        NSUbiquitousKeyValueStore.default.set(tokens.map { $0.base64EncodedString() }, forKey: "T_SLTokens")
+-        NSUbiquitousKeyValueStore.default.synchronize()
++        if AyuSettings.iCloudAvailable {
++            NSUbiquitousKeyValueStore.default.set(tokens.map { $0.base64EncodedString() }, forKey: "T_SLTokens")
++            NSUbiquitousKeyValueStore.default.synchronize()
++        }
+         
+         transaction.setStoredLoginTokens(tokens)
+     }).start()
+@@ -143,7 +145,7 @@ func sendFirebaseAuthorizationCode(network: Network, phoneNumber: String, apiId:
+ 
+ public func sendAuthorizationCode(accountManager: AccountManager<TelegramAccountManagerTypes>, account: UnauthorizedAccount, phoneNumber: String, apiId: Int32, apiHash: String, pushNotificationConfiguration: AuthorizationCodePushNotificationConfiguration?, firebaseSecretStream: Signal<[String: String], NoError>, syncContacts: Bool, disableAuthTokens: Bool = false, forcedPasswordSetupNotice: @escaping (Int32) -> (NoticeEntryKey, CodableEntry)?) -> Signal<SendAuthorizationCodeResult, AuthorizationCodeRequestError> {
+     var cloudValue: [Data] = []
+-    if let list = NSUbiquitousKeyValueStore.default.object(forKey: "T_SLTokens") as? [String] {
++    if AyuSettings.iCloudAvailable, let list = NSUbiquitousKeyValueStore.default.object(forKey: "T_SLTokens") as? [String] {
+         cloudValue = list.compactMap { string -> Data? in
+             guard let stringData = string.data(using: .utf8) else {
+                 return nil
 diff --git a/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift b/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift
 new file mode 100644
-index 00000000..9b9b138b
+index 00000000..b0557a17
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,142 @@
 +import Foundation
 +import Postbox
 +import SwiftSignalKit
@@ -106,6 +163,12 @@ index 00000000..9b9b138b
 +    public static var showSeconds: Bool {
 +        get { return flag("ayu.showSeconds") }
 +        set { setFlag("ayu.showSeconds", newValue) }
++    }
++
++    /// Есть ли у приложения права на iCloud. При установке через бесплатный Apple ID их нет,
++    /// а обращение к CloudKit без прав аварийно завершает приложение.
++    public static var iCloudAvailable: Bool {
++        return Bundle.main.object(forInfoDictionaryKey: "AyuAllowCloudKit") != nil
 +    }
 +
 +    static let deletedMarker = "🗑 Удалено"
