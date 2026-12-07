@@ -12,6 +12,22 @@ index 50927814..179c1175 100644
      visibility = ["//visibility:public"],
  )
  
+diff --git a/submodules/CloudData/Sources/CloudData.swift b/submodules/CloudData/Sources/CloudData.swift
+index 94b898dc..9a379916 100644
+--- a/submodules/CloudData/Sources/CloudData.swift
++++ b/submodules/CloudData/Sources/CloudData.swift
+@@ -11,6 +11,11 @@ private enum FetchError {
+ 
+ @available(iOS 10.0, *)
+ private func fetchRawData(prefix: String) -> Signal<Data, FetchError> {
++    // Личная сборка: после переподписи бесплатным Apple ID у приложения нет прав на iCloud,
++    // и CKContainer.default() аварийно завершает приложение. Запасной поиск адресов через iCloud отключён.
++    if Bundle.main.object(forInfoDictionaryKey: "AyuAllowCloudKit") == nil {
++        return .fail(.generic)
++    }
+     return Signal { subscriber in
+         let container = CKContainer.default()
+         let publicDatabase = container.database(with: .public)
 diff --git a/submodules/TelegramCore/Sources/ApiUtils/StoreMessage_Telegram.swift b/submodules/TelegramCore/Sources/ApiUtils/StoreMessage_Telegram.swift
 index 554b7bf6..050e82e3 100644
 --- a/submodules/TelegramCore/Sources/ApiUtils/StoreMessage_Telegram.swift
