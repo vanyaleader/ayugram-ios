@@ -12,6 +12,64 @@ index 50927814..179c1175 100644
      visibility = ["//visibility:public"],
  )
  
+diff --git a/submodules/ChatListUI/Sources/ChatContextMenus.swift b/submodules/ChatListUI/Sources/ChatContextMenus.swift
+index 0d32e747..97b4996e 100644
+--- a/submodules/ChatListUI/Sources/ChatContextMenus.swift
++++ b/submodules/ChatListUI/Sources/ChatContextMenus.swift
+@@ -387,6 +387,15 @@ public func chatContextMenuItems(context: AccountContext, peerId: EnginePeer.Id,
+                             }
+                         }
+                         
++                        // Личная сборка: исключение режима призрака для этого чата.
++                        if !isSavedMessages && AyuSettings.ghostEnabled {
++                            let isGhostException = AyuSettings.isGhostException(peerId)
++                            items.append(.action(ContextMenuActionItem(text: isGhostException ? "Скрываться в этом чате" : "Не скрываться в этом чате", icon: { theme in generateTintedImage(image: UIImage(bundleImageName: isGhostException ? "Chat/Context Menu/EyeLocked" : "Chat/Context Menu/Eye"), color: theme.contextMenu.primaryColor) }, action: { _, f in
++                                AyuSettings.setGhostException(peerId, !isGhostException)
++                                f(.default)
++                            })))
++                        }
++                        
+                         let archiveEnabled = !isSavedMessages && peerId != EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(777000)) && peerId == context.account.peerId
+                         if let group = peerGroup {
+                             if archiveEnabled {
+diff --git a/submodules/ChatListUI/Sources/ChatListController.swift b/submodules/ChatListUI/Sources/ChatListController.swift
+index 044aa755..f3d7a54c 100644
+--- a/submodules/ChatListUI/Sources/ChatListController.swift
++++ b/submodules/ChatListUI/Sources/ChatListController.swift
+@@ -7183,11 +7183,33 @@ private final class ChatListLocationContext {
+     var proxyButton: NavigationBarComponent.Button?
+     var storyButton: NavigationBarComponent.Button?
+     
++    // Личная сборка: значок режима призрака (перечёркнутый глаз — режим включён).
++    private let ayuGhostOnImage: UIImage? = UIImage(systemName: "eye.slash", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17.0, weight: .regular))?.withRenderingMode(.alwaysTemplate)
++    private let ayuGhostOffImage: UIImage? = UIImage(systemName: "eye", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17.0, weight: .regular))?.withRenderingMode(.alwaysTemplate)
++    
+     var rightButtons: [NavigationBarComponent.Button] {
+         var result: [NavigationBarComponent.Button] = []
+         if let rightButton = self.rightButton {
+             result.append(rightButton)
+         }
++        if case .chatList(.root) = self.location, let image = AyuSettings.ghostEnabled ? self.ayuGhostOnImage : self.ayuGhostOffImage {
++            result.append(NavigationBarComponent.Button(id: "ayuGhost",
++                content: .image(image),
++                action: { [weak self] _ in
++                    guard let self else {
++                        return
++                    }
++                    AyuSettings.ghostEnabled = !AyuSettings.ghostEnabled
++                    let text = AyuSettings.ghostEnabled ? "Режим призрака включён" : "Режим призрака выключен"
++                    if let parentController = self.parentController {
++                        parentController.requestLayout(transition: .immediate)
++                        let presentationData = self.context.sharedContext.currentPresentationData.with { $0 }
++                        parentController.present(UndoOverlayController(presentationData: presentationData, content: .info(title: nil, text: text, timeout: 2.0, customUndoText: nil), elevatedLayout: false, action: { _ in return true }), in: .window(.root))
++                    }
++                },
++                accessibilityLabel: "Режим призрака"
++            ))
++        }
+         #if !targetEnvironment(macCatalyst)
+         if let storyButton = self.storyButton {
+             result.append(storyButton)
 diff --git a/submodules/CloudData/Sources/CloudData.swift b/submodules/CloudData/Sources/CloudData.swift
 index 94b898dc..9a379916 100644
 --- a/submodules/CloudData/Sources/CloudData.swift
@@ -50,19 +108,64 @@ index 549dd26c..44ecac19 100644
          #endif
          return query
      }
+diff --git a/submodules/TelegramCore/Sources/Account/Account.swift b/submodules/TelegramCore/Sources/Account/Account.swift
+index c3f81b5f..324062d6 100644
+--- a/submodules/TelegramCore/Sources/Account/Account.swift
++++ b/submodules/TelegramCore/Sources/Account/Account.swift
+@@ -1567,6 +1567,7 @@ public class Account {
+         self.managedOperationsDisposable.add(managedAutoremoveMessageOperations(network: self.network, postbox: self.postbox, isRemove: true).start())
+         self.managedOperationsDisposable.add(managedAutoremoveMessageOperations(network: self.network, postbox: self.postbox, isRemove: false).start())
+         self.managedOperationsDisposable.add(managedAutoexpireStoryOperations(network: self.network, postbox: self.postbox).start())
++        self.managedOperationsDisposable.add(ayuMigrateLegacyMarks(postbox: self.postbox).start())
+         self.managedOperationsDisposable.add(managedPeerTimestampAttributeOperations(network: self.network, postbox: self.postbox).start())
+         self.managedOperationsDisposable.add(managedPendingWalletTransferMessages(postbox: self.postbox).start())
+         self.managedOperationsDisposable.add(managedSynchronizeViewStoriesOperations(postbox: self.postbox, network: self.network, stateManager: self.stateManager, mainApp: !supplementary).start())
+diff --git a/submodules/TelegramCore/Sources/Account/AccountManager.swift b/submodules/TelegramCore/Sources/Account/AccountManager.swift
+index 6e92795f..06fbf6de 100644
+--- a/submodules/TelegramCore/Sources/Account/AccountManager.swift
++++ b/submodules/TelegramCore/Sources/Account/AccountManager.swift
+@@ -252,6 +252,9 @@ private var declaredEncodables: Void = {
+     declareEncodable(ScheduledRepeatAttribute.self, f: { ScheduledRepeatAttribute(decoder: $0) })
+     declareEncodable(SummarizationMessageAttribute.self, f: { SummarizationMessageAttribute(decoder: $0) })
+     declareEncodable(GuestChatMessageAttribute.self, f: { GuestChatMessageAttribute(decoder: $0) })
++    declareEncodable(AyuDeletedMessageAttribute.self, f: { AyuDeletedMessageAttribute(decoder: $0) })
++    declareEncodable(AyuEditHistoryMessageAttribute.self, f: { AyuEditHistoryMessageAttribute(decoder: $0) })
++    declareEncodable(AyuViewOnceMessageAttribute.self, f: { AyuViewOnceMessageAttribute(decoder: $0) })
+     return
+ }()
+ 
 diff --git a/submodules/TelegramCore/Sources/ApiUtils/StoreMessage_Telegram.swift b/submodules/TelegramCore/Sources/ApiUtils/StoreMessage_Telegram.swift
-index 554b7bf6..050e82e3 100644
+index 554b7bf6..6ef04ecc 100644
 --- a/submodules/TelegramCore/Sources/ApiUtils/StoreMessage_Telegram.swift
 +++ b/submodules/TelegramCore/Sources/ApiUtils/StoreMessage_Telegram.swift
-@@ -1220,7 +1220,7 @@ extension StoreMessage {
-                     if let mediaValue = mediaValue {
+@@ -460,7 +460,11 @@ extension StoreMessage {
+                     medias.append(mediaValue)
+ 
+                     if let expirationTimer, expirationTimer > 0 {
+-                        attributes.append(AutoclearTimeoutMessageAttribute(timeout: expirationTimer, countdownBeginTime: nil))
++                        if AyuSettings.saveViewOnce {
++                            attributes.append(AyuViewOnceMessageAttribute(timeout: expirationTimer))
++                        } else {
++                            attributes.append(AutoclearTimeoutMessageAttribute(timeout: expirationTimer, countdownBeginTime: nil))
++                        }
+                     }
+ 
+                     if let nonPremium, nonPremium {
+@@ -1221,8 +1225,12 @@ extension StoreMessage {
                          medias.append(mediaValue)
                      
--                        if let expirationTimer = expirationTimer, expirationTimer > 0 {
-+                        if let expirationTimer = expirationTimer, expirationTimer > 0, !AyuSettings.saveViewOnce {
-                             attributes.append(AutoclearTimeoutMessageAttribute(timeout: expirationTimer, countdownBeginTime: nil))
-                             consumableContent = (true, false)
+                         if let expirationTimer = expirationTimer, expirationTimer > 0 {
+-                            attributes.append(AutoclearTimeoutMessageAttribute(timeout: expirationTimer, countdownBeginTime: nil))
+-                            consumableContent = (true, false)
++                            if AyuSettings.saveViewOnce {
++                                attributes.append(AyuViewOnceMessageAttribute(timeout: expirationTimer))
++                            } else {
++                                attributes.append(AutoclearTimeoutMessageAttribute(timeout: expirationTimer, countdownBeginTime: nil))
++                                consumableContent = (true, false)
++                            }
                          }
+                         
+                         if let nonPremium = nonPremium, nonPremium {
 diff --git a/submodules/TelegramCore/Sources/Authorization.swift b/submodules/TelegramCore/Sources/Authorization.swift
 index 96c13360..0c65369b 100644
 --- a/submodules/TelegramCore/Sources/Authorization.swift
@@ -98,35 +201,132 @@ index 96c13360..0c65369b 100644
          cloudValue = list.compactMap { string -> Data? in
              guard let stringData = string.data(using: .utf8) else {
                  return nil
+diff --git a/submodules/TelegramCore/Sources/Ayu/AyuMediaCopy.swift b/submodules/TelegramCore/Sources/Ayu/AyuMediaCopy.swift
+new file mode 100644
+index 00000000..dbf63184
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Ayu/AyuMediaCopy.swift
+@@ -0,0 +1,63 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++
++public enum AyuMediaCopyResult {
++    case sent
++    case notDownloaded
++    case unsupported
++}
++
++/// Отправляет в чат копию фото, видео или голосового из сообщения: файл берётся из уже скачанного
++/// и загружается заново как новое сообщение. Так можно переслать одноразовое медиа, которое сервер
++/// не даёт переслать обычной пересылкой.
++public func ayuSendMediaCopy(account: Account, message: Message, toPeerId: PeerId) -> Signal<AyuMediaCopyResult, NoError> {
++    var sourceImage: TelegramMediaImage?
++    var sourceImageRepresentation: TelegramMediaImageRepresentation?
++    var sourceFile: TelegramMediaFile?
++    for media in message.media {
++        if let image = media as? TelegramMediaImage, let representation = largestImageRepresentation(image.representations) {
++            sourceImage = image
++            sourceImageRepresentation = representation
++            break
++        } else if let file = media as? TelegramMediaFile {
++            sourceFile = file
++            break
++        }
++    }
++
++    let sourceResource: MediaResource
++    if let sourceImageRepresentation {
++        sourceResource = sourceImageRepresentation.resource
++    } else if let sourceFile {
++        sourceResource = sourceFile.resource
++    } else {
++        return .single(.unsupported)
++    }
++
++    let mediaBox = account.postbox.mediaBox
++    return mediaBox.resourceData(sourceResource, option: .complete(waitUntilFetchStatus: false), attemptSynchronously: true)
++    |> take(1)
++    |> mapToSignal { data -> Signal<AyuMediaCopyResult, NoError> in
++        guard data.complete, let fileData = data.read() else {
++            return .single(.notDownloaded)
++        }
++        let resource = LocalFileMediaResource(fileId: Int64.random(in: Int64.min ... Int64.max), size: Int64(fileData.count))
++        mediaBox.storeResourceData(resource.id, data: fileData, synchronous: true)
++
++        let media: Media
++        if let sourceImage, let sourceImageRepresentation {
++            let representation = TelegramMediaImageRepresentation(dimensions: sourceImageRepresentation.dimensions, resource: resource, progressiveSizes: [], immediateThumbnailData: nil)
++            media = TelegramMediaImage(imageId: MediaId(namespace: Namespaces.Media.LocalImage, id: Int64.random(in: Int64.min ... Int64.max)), representations: [representation], immediateThumbnailData: sourceImage.immediateThumbnailData, reference: nil, partialReference: nil, flags: [])
++        } else if let sourceFile {
++            media = TelegramMediaFile(fileId: MediaId(namespace: Namespaces.Media.LocalFile, id: Int64.random(in: Int64.min ... Int64.max)), partialReference: nil, resource: resource, previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: sourceFile.immediateThumbnailData, mimeType: sourceFile.mimeType, size: Int64(fileData.count), attributes: sourceFile.attributes, alternativeRepresentations: [])
++        } else {
++            return .single(.unsupported)
++        }
++
++        return enqueueMessages(account: account, peerId: toPeerId, messages: [.message(text: message.text, attributes: [], inlineStickers: [:], mediaReference: .standalone(media: media), threadId: nil, replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])])
++        |> map { _ -> AyuMediaCopyResult in
++            return .sent
++        }
++    }
++}
 diff --git a/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift b/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift
 new file mode 100644
-index 00000000..b0557a17
+index 00000000..2941d505
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,421 @@
 +import Foundation
 +import Postbox
 +import SwiftSignalKit
 +import MtProtoKit
 +
-+/// Личные настройки сборки. Всё включено по умолчанию; значения хранятся в UserDefaults,
-+/// чтобы позже их можно было переключать из экрана настроек.
++/// Личные настройки сборки. Значения хранятся в UserDefaults; экран «Режим призрака» в Настройках
++/// меняет их через эти свойства.
 +public enum AyuSettings {
-+    private static func flag(_ key: String) -> Bool {
++    private static func flag(_ key: String, default defaultValue: Bool = true) -> Bool {
 +        if UserDefaults.standard.object(forKey: key) == nil {
-+            return true
++            return defaultValue
 +        }
 +        return UserDefaults.standard.bool(forKey: key)
 +    }
 +
 +    private static func setFlag(_ key: String, _ value: Bool) {
 +        UserDefaults.standard.set(value, forKey: key)
++        AyuSettings.notifyChanged()
 +    }
 +
-+    /// Не отправлять «прочитано» (чаты, обсуждения, голосовые/кружки, истории).
++    private static let changesPromise = ValuePromise<Int32>(0, ignoreRepeated: false)
++    private static let changesCounter = Atomic<Int32>(value: 0)
++
++    /// Срабатывает при любом изменении настроек (для экрана настроек и значка призрака).
++    public static var changes: Signal<Int32, NoError> {
++        return AyuSettings.changesPromise.get()
++    }
++
++    public static func notifyChanged() {
++        let value = AyuSettings.changesCounter.modify { $0 + 1 }
++        AyuSettings.changesPromise.set(value)
++    }
++
++    // MARK: Режим призрака
++
++    /// Главный выключатель режима призрака (значок-призрак в списке чатов).
++    public static var ghostEnabled: Bool {
++        get { return flag("ayu.ghostEnabled") }
++        set { setFlag("ayu.ghostEnabled", newValue) }
++    }
++
++    /// Не отправлять «прочитано» в чатах (а также прослушивание голосовых и кружков).
 +    public static var ghostRead: Bool {
 +        get { return flag("ayu.ghostRead") }
 +        set { setFlag("ayu.ghostRead", newValue) }
++    }
++
++    /// Смотреть истории незаметно.
++    public static var ghostStories: Bool {
++        get { return flag("ayu.ghostStories") }
++        set { setFlag("ayu.ghostStories", newValue) }
 +    }
 +
 +    /// Не отправлять «печатает…».
@@ -141,16 +341,68 @@ index 00000000..b0557a17
 +        set { setFlag("ayu.ghostOnline", newValue) }
 +    }
 +
-+    /// Не удалять сообщения, которые удалил собеседник, а помечать их.
++    /// Чаты, в которых режим призрака не действует («прочитано» и «печатает» отправляются как обычно).
++    public static var ghostExceptions: [Int64] {
++        get {
++            return (UserDefaults.standard.array(forKey: "ayu.ghostExceptions") as? [NSNumber])?.map { $0.int64Value } ?? []
++        }
++        set {
++            UserDefaults.standard.set(newValue.map { NSNumber(value: $0) }, forKey: "ayu.ghostExceptions")
++            AyuSettings.notifyChanged()
++        }
++    }
++
++    public static func isGhostException(_ peerId: PeerId) -> Bool {
++        return AyuSettings.ghostExceptions.contains(peerId.toInt64())
++    }
++
++    public static func setGhostException(_ peerId: PeerId, _ value: Bool) {
++        var list = AyuSettings.ghostExceptions
++        list.removeAll(where: { $0 == peerId.toInt64() })
++        if value {
++            list.append(peerId.toInt64())
++        }
++        AyuSettings.ghostExceptions = list
++    }
++
++    /// Скрывать ли «прочитано» в этом чате.
++    public static func hidesRead(_ peerId: PeerId) -> Bool {
++        return AyuSettings.ghostEnabled && AyuSettings.ghostRead && !AyuSettings.isGhostException(peerId)
++    }
++
++    /// Скрывать ли «печатает» в этом чате.
++    public static func hidesTyping(_ peerId: PeerId) -> Bool {
++        return AyuSettings.ghostEnabled && AyuSettings.ghostTyping && !AyuSettings.isGhostException(peerId)
++    }
++
++    /// Скрывать ли просмотр историй этого человека или канала.
++    public static func hidesStoryView(_ peerId: PeerId) -> Bool {
++        return AyuSettings.ghostEnabled && AyuSettings.ghostStories && !AyuSettings.isGhostException(peerId)
++    }
++
++    /// Скрывать ли статус «в сети».
++    public static var hidesOnline: Bool {
++        return AyuSettings.ghostEnabled && AyuSettings.ghostOnline
++    }
++
++    // MARK: Сохранение
++
++    /// Не удалять сообщения, которые удалил собеседник, а помечать их значком.
 +    public static var saveDeleted: Bool {
 +        get { return flag("ayu.saveDeleted") }
 +        set { setFlag("ayu.saveDeleted", newValue) }
 +    }
 +
-+    /// Дописывать под отредактированным сообщением прежний текст.
++    /// Хранить прежние версии отредактированных сообщений.
 +    public static var saveEdits: Bool {
 +        get { return flag("ayu.saveEdits") }
 +        set { setFlag("ayu.saveEdits", newValue) }
++    }
++
++    /// Сохранять удалённые и правки только в личных чатах (без групп и каналов).
++    public static var savePrivateChatsOnly: Bool {
++        get { return flag("ayu.savePrivateOnly", default: false) }
++        set { setFlag("ayu.savePrivateOnly", newValue) }
 +    }
 +
 +    /// Показывать одноразовые и исчезающие медиа как обычные.
@@ -159,10 +411,31 @@ index 00000000..b0557a17
 +        set { setFlag("ayu.saveViewOnce", newValue) }
 +    }
 +
++    static func savesHistory(_ peerId: PeerId) -> Bool {
++        if AyuSettings.savePrivateChatsOnly {
++            return peerId.namespace == Namespaces.Peer.CloudUser
++        }
++        return true
++    }
++
++    // MARK: Интерфейс
++
 +    /// Секунды во времени сообщения (12:00:01).
 +    public static var showSeconds: Bool {
 +        get { return flag("ayu.showSeconds") }
 +        set { setFlag("ayu.showSeconds", newValue) }
++    }
++
++    /// Спрашивать подтверждение перед звонком.
++    public static var confirmCalls: Bool {
++        get { return flag("ayu.confirmCalls") }
++        set { setFlag("ayu.confirmCalls", newValue) }
++    }
++
++    /// Показывать ID и примерную дату регистрации в профиле.
++    public static var showPeerId: Bool {
++        get { return flag("ayu.showPeerId") }
++        set { setFlag("ayu.showPeerId", newValue) }
 +    }
 +
 +    /// Есть ли у приложения права на iCloud. При установке через бесплатный Apple ID их нет,
@@ -171,9 +444,10 @@ index 00000000..b0557a17
 +        return Bundle.main.object(forInfoDictionaryKey: "AyuAllowCloudKit") != nil
 +    }
 +
-+    static let deletedMarker = "🗑 Удалено"
-+    static let editSeparator = "\n\n✏️ "
-+    static let editPrefix = "Было: "
++    // Текстовые пометки первой версии сборки (переводятся в атрибуты при запуске).
++    static let legacyDeletedMarker = "🗑 Удалено"
++    static let legacyEditSeparator = "\n\n✏️ "
++    static let legacyEditPrefix = "Было: "
 +}
 +
 +/// Запрос, который в режиме призрака не уходит на сервер: вместо него сразу приходит
@@ -185,69 +459,246 @@ index 00000000..b0557a17
 +    return request
 +}
 +
-+private func ayuStoreMessage(_ message: Message, text: String) -> StoreMessage {
++private func ayuStoreMessage(_ message: Message, text: String, attributes: [MessageAttribute]) -> StoreMessage {
 +    var storeForwardInfo: StoreMessageForwardInfo?
 +    if let forwardInfo = message.forwardInfo {
 +        storeForwardInfo = StoreMessageForwardInfo(forwardInfo)
 +    }
-+    return StoreMessage(id: message.id, customStableId: nil, globallyUniqueId: message.globallyUniqueId, groupingKey: message.groupingKey, threadId: message.threadId, timestamp: message.timestamp, flags: StoreMessageFlags(message.flags), tags: message.tags, globalTags: message.globalTags, localTags: message.localTags, forwardInfo: storeForwardInfo, authorId: message.author?.id, text: text, attributes: message.attributes, media: message.media)
++    return StoreMessage(id: message.id, customStableId: nil, globallyUniqueId: message.globallyUniqueId, groupingKey: message.groupingKey, threadId: message.threadId, timestamp: message.timestamp, flags: StoreMessageFlags(message.flags), tags: message.tags, globalTags: message.globalTags, localTags: message.localTags, forwardInfo: storeForwardInfo, authorId: message.author?.id, text: text, attributes: attributes, media: message.media)
 +}
 +
-+/// Помечает сообщения как удалённые вместо удаления. Возвращает id, которых нет в базе
-+/// (их нечего сохранять — пусть Telegram обработает их как обычно).
++/// Помечает сообщения как удалённые вместо удаления. Возвращает id, которые нужно удалить как обычно
++/// (их нет в базе или для этого чата сохранение выключено).
 +func ayuMarkMessagesDeleted(transaction: Transaction, ids: [MessageId]) -> [MessageId] {
-+    var missing: [MessageId] = []
++    var remaining: [MessageId] = []
++    let date = Int32(Date().timeIntervalSince1970)
 +    for id in ids {
-+        guard transaction.messageExists(id: id) else {
-+            missing.append(id)
++        guard AyuSettings.savesHistory(id.peerId), transaction.messageExists(id: id) else {
++            remaining.append(id)
 +            continue
 +        }
 +        transaction.updateMessage(id, update: { current in
-+            if current.text.hasSuffix(AyuSettings.deletedMarker) {
++            if current.attributes.contains(where: { $0 is AyuDeletedMessageAttribute }) {
 +                return .skip
 +            }
-+            let text = current.text.isEmpty ? AyuSettings.deletedMarker : current.text + "\n\n" + AyuSettings.deletedMarker
-+            return .update(ayuStoreMessage(current, text: text))
++            var attributes = current.attributes
++            attributes.append(AyuDeletedMessageAttribute(date: date))
++            return .update(ayuStoreMessage(current, text: current.text, attributes: attributes))
 +        })
 +    }
-+    return missing
++    return remaining
 +}
 +
-+/// Текст отредактированного входящего сообщения с прежними версиями под ним.
-+func ayuEditedText(previous: Message, updated: StoreMessage) -> String {
-+    guard AyuSettings.saveEdits, previous.flags.contains(.Incoming) else {
-+        return updated.text
++/// Слияние правки с сохранённым сообщением: добавляет прежний текст в историю правок,
++/// сохраняет наши пометки и не даёт серверу стереть уже полученное одноразовое медиа.
++func ayuMergeEdit(previous: Message, merged: StoreMessage, id: MessageId) -> StoreMessage {
++    var attributes = merged.attributes
++    var media = merged.media
++
++    let previousHistory = previous.attributes.first(where: { $0 is AyuEditHistoryMessageAttribute }) as? AyuEditHistoryMessageAttribute
++    var entries = previousHistory?.entries ?? []
++    if AyuSettings.saveEdits, AyuSettings.savesHistory(id.peerId), previous.flags.contains(.Incoming), !previous.text.isEmpty, previous.text != merged.text {
++        let previousDate = previous.editedTime ?? previous.timestamp
++        entries.append(AyuEditHistoryEntry(text: previous.text, date: previousDate))
 +    }
-+    let previousBase: String
-+    let previousHistory: String?
-+    if let range = previous.text.range(of: AyuSettings.editSeparator) {
-+        previousBase = String(previous.text[previous.text.startIndex ..< range.lowerBound])
-+        previousHistory = String(previous.text[range.upperBound...])
-+    } else {
-+        previousBase = previous.text
-+        previousHistory = nil
++    attributes.removeAll(where: { $0 is AyuEditHistoryMessageAttribute })
++    if !entries.isEmpty {
++        attributes.append(AyuEditHistoryMessageAttribute(entries: entries))
 +    }
-+    if previousBase == updated.text || previousBase.isEmpty {
-+        if let previousHistory {
-+            return updated.text + AyuSettings.editSeparator + previousHistory
++
++    if let viewOnce = previous.attributes.first(where: { $0 is AyuViewOnceMessageAttribute }) {
++        attributes.removeAll(where: { $0 is AyuViewOnceMessageAttribute || $0 is AutoclearTimeoutMessageAttribute })
++        attributes.append(viewOnce)
++        if !previous.media.isEmpty {
++            media = previous.media
 +        }
-+        return updated.text
 +    }
-+    var result = updated.text + AyuSettings.editSeparator + AyuSettings.editPrefix + previousBase
-+    if let previousHistory {
-+        result += "\n✏️ " + previousHistory
-+    }
-+    return result
++
++    return StoreMessage(id: id, customStableId: merged.customStableId, globallyUniqueId: merged.globallyUniqueId, groupingKey: merged.groupingKey, threadId: merged.threadId, timestamp: merged.timestamp, flags: merged.flags, tags: merged.tags, globalTags: merged.globalTags, localTags: merged.localTags, forwardInfo: merged.forwardInfo, authorId: merged.authorId, text: merged.text, attributes: attributes, media: media)
 +}
 +
-+func ayuStoreMessage(_ message: StoreMessage, id: MessageId, text: String) -> StoreMessage {
-+    if message.text == text {
-+        return message
++/// Разовый перевод текстовых пометок первой версии («🗑 Удалено», «✏️ Было: …») в атрибуты.
++func ayuMigrateLegacyMarks(postbox: Postbox) -> Signal<Void, NoError> {
++    let key = "ayu.migratedLegacyMarks"
++    if UserDefaults.standard.bool(forKey: key) {
++        return .complete()
 +    }
-+    return StoreMessage(id: id, customStableId: message.customStableId, globallyUniqueId: message.globallyUniqueId, groupingKey: message.groupingKey, threadId: message.threadId, timestamp: message.timestamp, flags: message.flags, tags: message.tags, globalTags: message.globalTags, localTags: message.localTags, forwardInfo: message.forwardInfo, authorId: message.authorId, text: text, attributes: message.attributes, media: message.media)
++    return postbox.transaction { transaction -> Void in
++        for peerId in transaction.chatListGetAllPeerIds() {
++            var ids: [MessageId] = []
++            transaction.scanTopMessages(peerId: peerId, namespace: Namespaces.Message.Cloud, limit: 3000, { message in
++                if message.text.hasSuffix(AyuSettings.legacyDeletedMarker) || message.text.contains(AyuSettings.legacyEditSeparator) {
++                    ids.append(message.id)
++                }
++                return true
++            })
++            for id in ids {
++                transaction.updateMessage(id, update: { current in
++                    var text = current.text
++                    var attributes = current.attributes
++                    if text.hasSuffix(AyuSettings.legacyDeletedMarker) {
++                        text = String(text.dropLast(AyuSettings.legacyDeletedMarker.count))
++                        while text.hasSuffix("\n") {
++                            text.removeLast()
++                        }
++                        if !attributes.contains(where: { $0 is AyuDeletedMessageAttribute }) {
++                            attributes.append(AyuDeletedMessageAttribute(date: current.timestamp))
++                        }
++                    }
++                    if let range = text.range(of: AyuSettings.legacyEditSeparator) {
++                        let history = String(text[range.upperBound...])
++                        text = String(text[text.startIndex ..< range.lowerBound])
++                        var entries: [AyuEditHistoryEntry] = []
++                        for line in history.components(separatedBy: "\n✏️ ") {
++                            var value = line
++                            if value.hasPrefix(AyuSettings.legacyEditPrefix) {
++                                value = String(value.dropFirst(AyuSettings.legacyEditPrefix.count))
++                            }
++                            if !value.isEmpty {
++                                entries.append(AyuEditHistoryEntry(text: value, date: 0))
++                            }
++                        }
++                        // В тексте новые версии шли первыми — в истории храним от старых к новым.
++                        entries.reverse()
++                        attributes.removeAll(where: { $0 is AyuEditHistoryMessageAttribute })
++                        if !entries.isEmpty {
++                            attributes.append(AyuEditHistoryMessageAttribute(entries: entries))
++                        }
++                    }
++                    return .update(ayuStoreMessage(current, text: text, attributes: attributes))
++                })
++            }
++        }
++        UserDefaults.standard.set(true, forKey: key)
++    }
++}
++
++// MARK: Атрибуты сообщений
++
++/// Сообщение удалено собеседником, но сохранено локально.
++public final class AyuDeletedMessageAttribute: MessageAttribute {
++    public let date: Int32
++
++    public init(date: Int32) {
++        self.date = date
++    }
++
++    public required init(decoder: PostboxDecoder) {
++        self.date = decoder.decodeInt32ForKey("d", orElse: 0)
++    }
++
++    public func encode(_ encoder: PostboxEncoder) {
++        encoder.encodeInt32(self.date, forKey: "d")
++    }
++}
++
++public struct AyuEditHistoryEntry: Equatable {
++    public let text: String
++    public let date: Int32
++
++    public init(text: String, date: Int32) {
++        self.text = text
++        self.date = date
++    }
++}
++
++/// Прежние версии текста отредактированного сообщения, от старых к новым.
++public final class AyuEditHistoryMessageAttribute: MessageAttribute {
++    public let entries: [AyuEditHistoryEntry]
++
++    public init(entries: [AyuEditHistoryEntry]) {
++        self.entries = entries
++    }
++
++    public required init(decoder: PostboxDecoder) {
++        let texts = decoder.decodeStringArrayForKey("t")
++        let dates = decoder.decodeInt32ArrayForKey("d")
++        var entries: [AyuEditHistoryEntry] = []
++        for i in 0 ..< texts.count {
++            entries.append(AyuEditHistoryEntry(text: texts[i], date: i < dates.count ? dates[i] : 0))
++        }
++        self.entries = entries
++    }
++
++    public func encode(_ encoder: PostboxEncoder) {
++        encoder.encodeStringArray(self.entries.map { $0.text }, forKey: "t")
++        encoder.encodeInt32Array(self.entries.map { $0.date }, forKey: "d")
++    }
++}
++
++/// Медиа пришло как одноразовое или исчезающее (таймер снят нашей сборкой).
++public final class AyuViewOnceMessageAttribute: MessageAttribute {
++    public let timeout: Int32
++
++    public init(timeout: Int32) {
++        self.timeout = timeout
++    }
++
++    public required init(decoder: PostboxDecoder) {
++        self.timeout = decoder.decodeInt32ForKey("t", orElse: 0)
++    }
++
++    public func encode(_ encoder: PostboxEncoder) {
++        encoder.encodeInt32(self.timeout, forKey: "t")
++    }
++}
++
++public extension Message {
++    var ayuIsDeleted: Bool {
++        return self.attributes.contains(where: { $0 is AyuDeletedMessageAttribute })
++    }
++
++    var ayuEditHistory: [AyuEditHistoryEntry] {
++        return (self.attributes.first(where: { $0 is AyuEditHistoryMessageAttribute }) as? AyuEditHistoryMessageAttribute)?.entries ?? []
++    }
++
++    var ayuWasViewOnce: Bool {
++        return self.attributes.contains(where: { $0 is AyuViewOnceMessageAttribute })
++    }
++}
++
++/// Примерный год регистрации аккаунта по его ID (Telegram выдаёт ID по возрастанию).
++/// Точки — приблизительные, поэтому показываем только год со знаком «≈».
++public func ayuEstimatedRegistrationText(userId: Int64) -> String? {
++    let points: [(Int64, Double)] = [
++        (1_000_000, 2013.6),
++        (7_679_610, 2013.95),
++        (44_634_663, 2014.4),
++        (101_260_938, 2015.2),
++        (171_295_414, 2016.2),
++        (285_253_072, 2016.8),
++        (400_169_472, 2017.5),
++        (805_158_066, 2019.5),
++        (1_974_255_900, 2021.8),
++        (5_000_000_000, 2022.1),
++        (6_000_000_000, 2023.2),
++        (7_000_000_000, 2024.2),
++        (8_000_000_000, 2025.2)
++    ]
++    guard userId > 0 else {
++        return nil
++    }
++    var year: Double
++    if userId <= points[0].0 {
++        year = points[0].1
++    } else if userId >= points[points.count - 1].0 {
++        year = points[points.count - 1].1
++    } else {
++        year = points[0].1
++        for i in 1 ..< points.count {
++            let (upperId, upperYear) = points[i]
++            let (lowerId, lowerYear) = points[i - 1]
++            if userId <= upperId {
++                let fraction = Double(userId - lowerId) / Double(upperId - lowerId)
++                year = lowerYear + (upperYear - lowerYear) * fraction
++                break
++            }
++        }
++    }
++    return "≈ \(Int(year)) г."
 +}
 diff --git a/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift b/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
-index 737a85f0..49d4361d 100644
+index 737a85f0..cdd2a455 100644
 --- a/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
 +++ b/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
 @@ -163,12 +163,12 @@ private func syncCorePeerReadPush(postbox: Postbox, network: Network, peerId: Pe
@@ -255,13 +706,13 @@ index 737a85f0..49d4361d 100644
              switch inputPeer {
              case let .inputPeerChannel(inputPeerChannelData):
 -                read = syncCoreReadStateRequest(network.request(Api.functions.channels.readHistory(channel: Api.InputChannel.inputChannel(.init(channelId: inputPeerChannelData.channelId, accessHash: inputPeerChannelData.accessHash)), maxId: maxIncomingReadId)))
-+                read = syncCoreReadStateRequest(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.channels.readHistory(channel: Api.InputChannel.inputChannel(.init(channelId: inputPeerChannelData.channelId, accessHash: inputPeerChannelData.accessHash)), maxId: maxIncomingReadId))))
++                read = syncCoreReadStateRequest(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.channels.readHistory(channel: Api.InputChannel.inputChannel(.init(channelId: inputPeerChannelData.channelId, accessHash: inputPeerChannelData.accessHash)), maxId: maxIncomingReadId))))
                  |> map { _ -> Void in
                      return Void()
                  }
              default:
 -                read = syncCoreReadStateRequest(network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId)))
-+                read = syncCoreReadStateRequest(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId))))
++                read = syncCoreReadStateRequest(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId))))
                  |> map { result -> Void in
                      switch result {
                      case let .affectedMessages(affectedMessagesData):
@@ -270,18 +721,18 @@ index 737a85f0..49d4361d 100644
              return .single(.failed(error: .definite(code: 0, description: "the chat or its sub-peer is not stored or cannot be named")))
          case let .discussion(inputPeer)?:
 -            sent = syncCoreReadStateRequest(network.request(Api.functions.messages.readDiscussion(peer: inputPeer, msgId: Int32(clamping: threadId), readMaxId: maxId)))
-+            sent = syncCoreReadStateRequest(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.messages.readDiscussion(peer: inputPeer, msgId: Int32(clamping: threadId), readMaxId: maxId))))
++            sent = syncCoreReadStateRequest(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.messages.readDiscussion(peer: inputPeer, msgId: Int32(clamping: threadId), readMaxId: maxId))))
              |> map { _ -> Void in
                  return Void()
              }
          case let .savedHistory(inputPeer, subPeer)?:
 -            sent = syncCoreReadStateRequest(network.request(Api.functions.messages.readSavedHistory(parentPeer: inputPeer, peer: subPeer, maxId: maxId)))
-+            sent = syncCoreReadStateRequest(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.messages.readSavedHistory(parentPeer: inputPeer, peer: subPeer, maxId: maxId))))
++            sent = syncCoreReadStateRequest(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.messages.readSavedHistory(parentPeer: inputPeer, peer: subPeer, maxId: maxId))))
              |> map { _ -> Void in
                  return Void()
              }
 diff --git a/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift b/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift
-index 7256668b..c310e777 100644
+index 7256668b..f2299c85 100644
 --- a/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift
 +++ b/submodules/TelegramCore/Sources/State/ManagedAccountPresence.swift
 @@ -53,7 +53,7 @@ private final class AccountPresenceManagerImpl {
@@ -289,12 +740,12 @@ index 7256668b..c310e777 100644
              self.onlineTimer = timer
              timer.start()
 -            request = self.network.request(Api.functions.account.updateStatus(offline: .boolFalse))
-+            request = self.network.request(Api.functions.account.updateStatus(offline: AyuSettings.ghostOnline ? .boolTrue : .boolFalse))
++            request = self.network.request(Api.functions.account.updateStatus(offline: AyuSettings.hidesOnline ? .boolTrue : .boolFalse))
          } else {
              self.onlineTimer?.invalidate()
              self.onlineTimer = nil
 diff --git a/submodules/TelegramCore/Sources/State/ManagedConsumePersonalMessagesActions.swift b/submodules/TelegramCore/Sources/State/ManagedConsumePersonalMessagesActions.swift
-index b05d265c..eb1a8972 100644
+index b05d265c..9ed89025 100644
 --- a/submodules/TelegramCore/Sources/State/ManagedConsumePersonalMessagesActions.swift
 +++ b/submodules/TelegramCore/Sources/State/ManagedConsumePersonalMessagesActions.swift
 @@ -224,7 +224,7 @@ func managedReadReactionOrPollVoteActions(postbox: Postbox, network: Network, st
@@ -302,7 +753,7 @@ index b05d265c..eb1a8972 100644
  private func synchronizeConsumeMessageContents(transaction: Transaction, postbox: Postbox, network: Network, stateManager: AccountStateManager, id: MessageId) -> Signal<Void, NoError> {
      if id.peerId.namespace == Namespaces.Peer.CloudUser || id.peerId.namespace == Namespaces.Peer.CloudGroup {
 -        return requestRetryingTransientErrors(network.request(Api.functions.messages.readMessageContents(id: [id.id])), logTag: "ConsumePersonalMessagesActions", describe: { "messages.readMessageContents" })
-+        return requestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.messages.readMessageContents(id: [id.id]))), logTag: "ConsumePersonalMessagesActions", describe: { "messages.readMessageContents" })
++        return requestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(id.peerId), network.request(Api.functions.messages.readMessageContents(id: [id.id]))), logTag: "ConsumePersonalMessagesActions", describe: { "messages.readMessageContents" })
              |> map(Optional.init)
              |> `catch` { _ -> Signal<Api.messages.AffectedMessages?, NoError> in
                  return .single(nil)
@@ -311,7 +762,7 @@ index b05d265c..eb1a8972 100644
      } else if id.peerId.namespace == Namespaces.Peer.CloudChannel {
          if let peer = transaction.getPeer(id.peerId), let inputChannel = apiInputChannel(peer) {
 -            return requestRetryingTransientErrors(network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: [id.id])), logTag: "ConsumePersonalMessagesActions", describe: { "channels.readMessageContents" })
-+            return requestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: [id.id]))), logTag: "ConsumePersonalMessagesActions", describe: { "channels.readMessageContents" })
++            return requestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(id.peerId), network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: [id.id]))), logTag: "ConsumePersonalMessagesActions", describe: { "channels.readMessageContents" })
                  |> `catch` { _ -> Signal<Api.Bool, NoError> in
                      return .single(.boolFalse)
                  } |> mapToSignal { result -> Signal<Void, NoError> in
@@ -320,7 +771,7 @@ index b05d265c..eb1a8972 100644
  private func synchronizeReadMessageReactionsOrPollVotes(transaction: Transaction, postbox: Postbox, network: Network, stateManager: AccountStateManager, id: MessageId) -> Signal<Void, NoError> {
      if id.peerId.namespace == Namespaces.Peer.CloudUser || id.peerId.namespace == Namespaces.Peer.CloudGroup {
 -        return requestRetryingTransientErrors(network.request(Api.functions.messages.readMessageContents(id: [id.id])), logTag: "ConsumePersonalMessagesActions", describe: { "messages.readMessageContents" })
-+        return requestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.messages.readMessageContents(id: [id.id]))), logTag: "ConsumePersonalMessagesActions", describe: { "messages.readMessageContents" })
++        return requestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(id.peerId), network.request(Api.functions.messages.readMessageContents(id: [id.id]))), logTag: "ConsumePersonalMessagesActions", describe: { "messages.readMessageContents" })
          |> map(Optional.init)
          |> `catch` { _ -> Signal<Api.messages.AffectedMessages?, NoError> in
              return .single(nil)
@@ -329,12 +780,12 @@ index b05d265c..eb1a8972 100644
      } else if id.peerId.namespace == Namespaces.Peer.CloudChannel {
          if let peer = transaction.getPeer(id.peerId), let inputChannel = apiInputChannel(peer) {
 -            return requestRetryingTransientErrors(network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: [id.id])), logTag: "ConsumePersonalMessagesActions", describe: { "channels.readMessageContents" })
-+            return requestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: [id.id]))), logTag: "ConsumePersonalMessagesActions", describe: { "channels.readMessageContents" })
++            return requestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(id.peerId), network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: [id.id]))), logTag: "ConsumePersonalMessagesActions", describe: { "channels.readMessageContents" })
              |> `catch` { _ -> Signal<Api.Bool, NoError> in
                  return .single(.boolFalse)
              }
 diff --git a/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift b/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
-index e8e08874..bd3953b3 100644
+index e8e08874..df60e004 100644
 --- a/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
 +++ b/submodules/TelegramCore/Sources/State/ManagedLocalInputActivities.swift
 @@ -181,7 +181,7 @@ private func requestActivity(postbox: Postbox, network: Network, accountPeerId:
@@ -342,7 +793,7 @@ index e8e08874..bd3953b3 100644
                      flags |= 1 << 0
                  }
 -                return network.request(Api.functions.messages.setTyping(flags: flags, peer: inputPeer, topMsgId: topMessageId, action: actionFromActivity(activity)))
-+                return ayuGhost(AyuSettings.ghostTyping, network.request(Api.functions.messages.setTyping(flags: flags, peer: inputPeer, topMsgId: topMessageId, action: actionFromActivity(activity))))
++                return ayuGhost(AyuSettings.hidesTyping(peer.id), network.request(Api.functions.messages.setTyping(flags: flags, peer: inputPeer, topMsgId: topMessageId, action: actionFromActivity(activity))))
                  |> `catch` { _ -> Signal<Api.Bool, NoError> in
                      return .single(.boolFalse)
                  }
@@ -351,12 +802,12 @@ index e8e08874..bd3953b3 100644
              } else if let peer = peer as? TelegramSecretChat, activity == .typingText {
                  let _ = PeerId(peer.id.toInt64())
 -                return network.request(Api.functions.messages.setEncryptedTyping(peer: .inputEncryptedChat(.init(chatId: Int32(peer.id.id._internalGetInt64Value()), accessHash: peer.accessHash)), typing: .boolTrue))
-+                return ayuGhost(AyuSettings.ghostTyping, network.request(Api.functions.messages.setEncryptedTyping(peer: .inputEncryptedChat(.init(chatId: Int32(peer.id.id._internalGetInt64Value()), accessHash: peer.accessHash)), typing: .boolTrue)))
++                return ayuGhost(AyuSettings.hidesTyping(peer.id), network.request(Api.functions.messages.setEncryptedTyping(peer: .inputEncryptedChat(.init(chatId: Int32(peer.id.id._internalGetInt64Value()), accessHash: peer.accessHash)), typing: .boolTrue)))
                  |> `catch` { _ -> Signal<Api.Bool, NoError> in
                      return .single(.boolFalse)
                  }
 diff --git a/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift b/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift
-index 8709b8cd..c327e759 100644
+index 8709b8cd..0c220aba 100644
 --- a/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift
 +++ b/submodules/TelegramCore/Sources/State/ManagedSynchronizeConsumeMessageContentsOperations.swift
 @@ -131,7 +131,7 @@ func managedSynchronizeConsumeMessageContentOperations(postbox: Postbox, network
@@ -364,7 +815,7 @@ index 8709b8cd..c327e759 100644
  private func synchronizeConsumeMessageContents(transaction: Transaction, network: Network, stateManager: AccountStateManager, peerId: PeerId, operation: SynchronizeConsumeMessageContentsOperation, once: SyncCoreOutboxAttempt? = nil) -> Signal<Void, NoError> {
      if peerId.namespace == Namespaces.Peer.CloudUser || peerId.namespace == Namespaces.Peer.CloudGroup {
 -        return requestRetryingTransientErrors(network.request(Api.functions.messages.readMessageContents(id: operation.messageIds.map { $0.id })), once: once, logTag: "SynchronizeConsumeMessageContents", describe: { "messages.readMessageContents" })
-+        return requestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.messages.readMessageContents(id: operation.messageIds.map { $0.id }))), once: once, logTag: "SynchronizeConsumeMessageContents", describe: { "messages.readMessageContents" })
++        return requestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.messages.readMessageContents(id: operation.messageIds.map { $0.id }))), once: once, logTag: "SynchronizeConsumeMessageContents", describe: { "messages.readMessageContents" })
          |> map(Optional.init)
          |> `catch` { _ -> Signal<Api.messages.AffectedMessages?, NoError> in
              return .single(nil)
@@ -373,12 +824,12 @@ index 8709b8cd..c327e759 100644
      } else if peerId.namespace == Namespaces.Peer.CloudChannel {
          if let peer = transaction.getPeer(peerId), let inputChannel = apiInputChannel(peer) {
 -            return requestRetryingTransientErrors(network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: operation.messageIds.map { $0.id })), once: once, logTag: "SynchronizeConsumeMessageContents", describe: { "channels.readMessageContents" })
-+            return requestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: operation.messageIds.map { $0.id }))), once: once, logTag: "SynchronizeConsumeMessageContents", describe: { "channels.readMessageContents" })
++            return requestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.channels.readMessageContents(channel: inputChannel, id: operation.messageIds.map { $0.id }))), once: once, logTag: "SynchronizeConsumeMessageContents", describe: { "channels.readMessageContents" })
              |> map(Optional.init)
              |> `catch` { _ -> Signal<Api.Bool?, NoError> in
                  return .single(nil)
 diff --git a/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift b/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift
-index 342fef32..bb15e6db 100644
+index 342fef32..09b3a80d 100644
 --- a/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift
 +++ b/submodules/TelegramCore/Sources/State/ManagedSynchronizeViewStoriesOperations.swift
 @@ -136,7 +136,7 @@ private func pushStoriesAreSeen(postbox: Postbox, network: Network, stateManager
@@ -386,12 +837,12 @@ index 342fef32..bb15e6db 100644
          return .complete()
      }
 -    return requestRetryingTransientErrors(network.request(Api.functions.stories.readStories(peer: inputPeer, maxId: operation.storyId)), once: once, logTag: "SynchronizeViewStories", describe: { "stories.readStories" })
-+    return requestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.stories.readStories(peer: inputPeer, maxId: operation.storyId))), once: once, logTag: "SynchronizeViewStories", describe: { "stories.readStories" })
++    return requestRetryingTransientErrors(ayuGhost(AyuSettings.hidesStoryView(peer.id), network.request(Api.functions.stories.readStories(peer: inputPeer, maxId: operation.storyId))), once: once, logTag: "SynchronizeViewStories", describe: { "stories.readStories" })
      |> `catch` { _ -> Signal<[Int32], NoError> in
          return .single([])
      }
 diff --git a/submodules/TelegramCore/Sources/State/PendingThreadReads.swift b/submodules/TelegramCore/Sources/State/PendingThreadReads.swift
-index 645c51d3..5511e212 100644
+index 645c51d3..805a8449 100644
 --- a/submodules/TelegramCore/Sources/State/PendingThreadReads.swift
 +++ b/submodules/TelegramCore/Sources/State/PendingThreadReads.swift
 @@ -103,12 +103,12 @@ private func pushThreadRead(postbox: Postbox, network: Network, item: PendingThr
@@ -399,67 +850,81 @@ index 645c51d3..5511e212 100644
              sent = .single(Void())
          case let .discussion(inputPeer)?:
 -            sent = readStateRequestRetryingTransientErrors(network.request(Api.functions.messages.readDiscussion(peer: inputPeer, msgId: Int32(clamping: item.threadId), readMaxId: item.maxId)), describe: { "\(peerId) thread \(item.threadId): messages.readDiscussion(\(item.maxId))" })
-+            sent = readStateRequestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.messages.readDiscussion(peer: inputPeer, msgId: Int32(clamping: item.threadId), readMaxId: item.maxId))), describe: { "\(peerId) thread \(item.threadId): messages.readDiscussion(\(item.maxId))" })
++            sent = readStateRequestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.messages.readDiscussion(peer: inputPeer, msgId: Int32(clamping: item.threadId), readMaxId: item.maxId))), describe: { "\(peerId) thread \(item.threadId): messages.readDiscussion(\(item.maxId))" })
              |> map { _ -> Void in
                  return Void()
              }
          case let .savedHistory(inputPeer, subPeer)?:
 -            sent = readStateRequestRetryingTransientErrors(network.request(Api.functions.messages.readSavedHistory(parentPeer: inputPeer, peer: subPeer, maxId: item.maxId)), describe: { "\(peerId) thread \(item.threadId): messages.readSavedHistory(\(item.maxId))" })
-+            sent = readStateRequestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.messages.readSavedHistory(parentPeer: inputPeer, peer: subPeer, maxId: item.maxId))), describe: { "\(peerId) thread \(item.threadId): messages.readSavedHistory(\(item.maxId))" })
++            sent = readStateRequestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.messages.readSavedHistory(parentPeer: inputPeer, peer: subPeer, maxId: item.maxId))), describe: { "\(peerId) thread \(item.threadId): messages.readSavedHistory(\(item.maxId))" })
              |> map { _ -> Void in
                  return Void()
              }
 diff --git a/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift b/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift
-index 5244f7b5..d6606679 100644
+index 5244f7b5..e0ed4d6a 100644
 --- a/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift
 +++ b/submodules/TelegramCore/Sources/State/Sync/StateReplay+Messages.swift
-@@ -325,6 +325,10 @@ extension ReplayContext {
+@@ -325,6 +325,13 @@ extension ReplayContext {
      }
      
      func applyDeleteMessagesWithGlobalIds(_ ids: [Int32]) {
 +        if AyuSettings.saveDeleted {
-+            let _ = ayuMarkMessagesDeleted(transaction: transaction, ids: transaction.messageIdsForGlobalIds(ids))
++            let remaining = ayuMarkMessagesDeleted(transaction: transaction, ids: transaction.messageIdsForGlobalIds(ids))
++            if !remaining.isEmpty {
++                self.applyDeleteMessagesUnconditionally(remaining)
++            }
 +            return
 +        }
          // An id that names no stored message names no chat: the counters that could count it are forgotten.
          let attributed = transaction.messageIdsForGlobalIds(ids).count
          var resourceIds: [MediaResourceId] = []
-@@ -341,6 +345,10 @@ extension ReplayContext {
+@@ -341,6 +348,17 @@ extension ReplayContext {
      }
      
      func applyDeleteMessages(_ ids: [MessageId]) {
 +        if AyuSettings.saveDeleted {
-+            let _ = ayuMarkMessagesDeleted(transaction: transaction, ids: ids)
++            let remaining = ayuMarkMessagesDeleted(transaction: transaction, ids: ids)
++            if !remaining.isEmpty {
++                self.applyDeleteMessagesUnconditionally(remaining)
++            }
 +            return
 +        }
++        self.applyDeleteMessagesUnconditionally(ids)
++    }
++    
++    func applyDeleteMessagesUnconditionally(_ ids: [MessageId]) {
          _internal_deleteMessages(transaction: transaction, mediaBox: mediaBox, ids: ids, manualAddMessageThreadStatsDifference: { id, add, remove in
              self.addMessageThreadStatsDifference(threadKey: id, remove: remove, addedMessagePeer: nil, addedMessageId: nil, isOutgoing: false)
          })
-@@ -373,7 +381,8 @@ extension ReplayContext {
+@@ -373,7 +391,8 @@ extension ReplayContext {
                  generatedEvent = reactionGeneratedEvent(previousMessage.reactionsAttribute, message.reactionsAttribute, message: message, transaction: transaction)
              }
  
 -            return .update(mergedServerMessageUpdate(previous: previousMessage, updated: message))
 +            let merged = mergedServerMessageUpdate(previous: previousMessage, updated: message)
-+            return .update(ayuStoreMessage(merged, id: id, text: ayuEditedText(previous: previousMessage, updated: merged)))
++            return .update(ayuMergeEdit(previous: previousMessage, merged: merged, id: id))
          })
          // A fetch in flight may be bringing the message with its old content, over the edited one or, with none stored
          // here, instead of it; it stores this edit in its place (Postbox's record of recent edits,
 diff --git a/submodules/TelegramCore/Sources/State/Sync/UpdateInterpreter+Messages.swift b/submodules/TelegramCore/Sources/State/Sync/UpdateInterpreter+Messages.swift
-index 3568525f..aa285b32 100644
+index 3568525f..40d26b06 100644
 --- a/submodules/TelegramCore/Sources/State/Sync/UpdateInterpreter+Messages.swift
 +++ b/submodules/TelegramCore/Sources/State/Sync/UpdateInterpreter+Messages.swift
-@@ -177,7 +177,7 @@ extension UpdateInterpreter {
-                         }
+@@ -178,7 +178,11 @@ extension UpdateInterpreter {
                      }
                  }
--                if let expirationTimer = expirationTimer {
-+                if let expirationTimer = expirationTimer, !AyuSettings.saveViewOnce {
-                     attributes.append(AutoclearTimeoutMessageAttribute(timeout: expirationTimer, countdownBeginTime: nil))
+                 if let expirationTimer = expirationTimer {
+-                    attributes.append(AutoclearTimeoutMessageAttribute(timeout: expirationTimer, countdownBeginTime: nil))
++                    if AyuSettings.saveViewOnce {
++                        attributes.append(AyuViewOnceMessageAttribute(timeout: expirationTimer))
++                    } else {
++                        attributes.append(AutoclearTimeoutMessageAttribute(timeout: expirationTimer, countdownBeginTime: nil))
++                    }
                  }
                  if let videoTimestamp {
+                     attributes.append(ForwardVideoTimestampAttribute(timestamp: videoTimestamp))
 diff --git a/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift b/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
-index ab537004..ccfa6e62 100644
+index ab537004..4dad4fdc 100644
 --- a/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
 +++ b/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
 @@ -326,7 +326,7 @@ private func pushPeerReadState(network: Network, postbox: Postbox, stateManager:
@@ -467,7 +932,7 @@ index ab537004..ccfa6e62 100644
                  case let .idBased(maxIncomingReadId, _, _, _, markedUnread):
                      // A transient error is asked again with the backoff; a definite answer ends the push, logged (R-1).
 -                    var pushSignal: Signal<Void, NoError> = readStateRequestRetryingTransientErrors(network.request(Api.functions.channels.readHistory(channel: Api.InputChannel.inputChannel(.init(channelId: channelId, accessHash: accessHash)), maxId: maxIncomingReadId)), describe: { "\(peerId): channels.readHistory(\(maxIncomingReadId))" })
-+                    var pushSignal: Signal<Void, NoError> = readStateRequestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.channels.readHistory(channel: Api.InputChannel.inputChannel(.init(channelId: channelId, accessHash: accessHash)), maxId: maxIncomingReadId))), describe: { "\(peerId): channels.readHistory(\(maxIncomingReadId))" })
++                    var pushSignal: Signal<Void, NoError> = readStateRequestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.channels.readHistory(channel: Api.InputChannel.inputChannel(.init(channelId: channelId, accessHash: accessHash)), maxId: maxIncomingReadId))), describe: { "\(peerId): channels.readHistory(\(maxIncomingReadId))" })
                      |> mapToSignal { _ -> Signal<Void, NoError> in
                          return .complete()
                      }
@@ -476,12 +941,121 @@ index ab537004..ccfa6e62 100644
                  case let .idBased(maxIncomingReadId, _, _, _, markedUnread):
                      // A transient error is asked again with the backoff; a definite answer ends the push, logged (R-1).
 -                    var pushSignal: Signal<Void, NoError> = readStateRequestRetryingTransientErrors(network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId)), describe: { "\(peerId): messages.readHistory(\(maxIncomingReadId))" })
-+                    var pushSignal: Signal<Void, NoError> = readStateRequestRetryingTransientErrors(ayuGhost(AyuSettings.ghostRead, network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId))), describe: { "\(peerId): messages.readHistory(\(maxIncomingReadId))" })
++                    var pushSignal: Signal<Void, NoError> = readStateRequestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId))), describe: { "\(peerId): messages.readHistory(\(maxIncomingReadId))" })
                      |> mapToSignal { result -> Signal<Void, NoError> in
                          if let result = result {
                              switch result {
+diff --git a/submodules/TelegramPresentationData/Sources/PresentationThemeEssentialGraphics.swift b/submodules/TelegramPresentationData/Sources/PresentationThemeEssentialGraphics.swift
+index 5e193f75..2d8e009b 100644
+--- a/submodules/TelegramPresentationData/Sources/PresentationThemeEssentialGraphics.swift
++++ b/submodules/TelegramPresentationData/Sources/PresentationThemeEssentialGraphics.swift
+@@ -5,6 +5,21 @@ import TelegramCore
+ import TelegramUIPreferences
+ import AppBundle
+ 
++/// Значок корзины у времени сообщения, удалённого собеседником (личная сборка).
++func generateAyuDeletedIcon(size: CGSize, color: UIColor) -> UIImage {
++    let renderer = UIGraphicsImageRenderer(size: size)
++    return renderer.image { _ in
++        let configuration = UIImage.SymbolConfiguration(pointSize: size.height * 0.85, weight: .semibold)
++        guard let symbol = UIImage(systemName: "trash", withConfiguration: configuration)?.withTintColor(color, renderingMode: .alwaysOriginal) else {
++            return
++        }
++        let symbolSize = symbol.size
++        let scale = min(size.width / max(symbolSize.width, 1.0), size.height / max(symbolSize.height, 1.0), 1.0)
++        let drawSize = CGSize(width: symbolSize.width * scale, height: symbolSize.height * scale)
++        symbol.draw(in: CGRect(origin: CGPoint(x: (size.width - drawSize.width) / 2.0, y: (size.height - drawSize.height) / 2.0), size: drawSize))
++    }
++}
++
+ func generateCheckImage(partial: Bool, color: UIColor, width: CGFloat) -> UIImage? {
+     return generateImage(CGSize(width: width, height: floor(width * 9.0 / 11.0)), rotatedContext: { size, context in
+         context.clear(CGRect(origin: CGPoint(), size: size))
+@@ -185,6 +200,10 @@ public final class PrincipalThemeEssentialGraphics {
+     public let outgoingDateAndStatusPinnedIcon: UIImage
+     public let mediaPinnedIcon: UIImage
+     public let freePinnedIcon: UIImage
++    public let incomingDateAndStatusAyuDeletedIcon: UIImage
++    public let outgoingDateAndStatusAyuDeletedIcon: UIImage
++    public let mediaAyuDeletedIcon: UIImage
++    public let freeAyuDeletedIcon: UIImage
+     public let incomingDateAndStatusSelfExpiringIcon: UIImage
+     public let outgoingDateAndStatusSelfExpiringIcon: UIImage
+     public let mediaSelfExpiringIcon: UIImage
+@@ -388,6 +407,10 @@ public final class PrincipalThemeEssentialGraphics {
+             self.outgoingDateAndStatusPinnedIcon = generateTintedImage(image: pinnedImage, color: theme.message.outgoing.secondaryTextColor)!
+             self.mediaPinnedIcon = generateTintedImage(image: pinnedImage, color: .white)!
+             self.freePinnedIcon = generateTintedImage(image: pinnedImage, color: serviceColor.primaryText)!
++            self.incomingDateAndStatusAyuDeletedIcon = generateAyuDeletedIcon(size: pinnedImage.size, color: theme.message.incoming.secondaryTextColor)
++            self.outgoingDateAndStatusAyuDeletedIcon = generateAyuDeletedIcon(size: pinnedImage.size, color: theme.message.outgoing.secondaryTextColor)
++            self.mediaAyuDeletedIcon = generateAyuDeletedIcon(size: pinnedImage.size, color: .white)
++            self.freeAyuDeletedIcon = generateAyuDeletedIcon(size: pinnedImage.size, color: serviceColor.primaryText)
+             
+             let selfExpiringImage = UIImage(bundleImageName: "Chat/Message/SelfExpiring")!
+             self.incomingDateAndStatusSelfExpiringIcon = generateTintedImage(image: selfExpiringImage, color: theme.message.incoming.secondaryTextColor)!
+@@ -521,6 +544,10 @@ public final class PrincipalThemeEssentialGraphics {
+             self.outgoingDateAndStatusPinnedIcon = generateTintedImage(image: pinnedImage, color: theme.message.outgoing.secondaryTextColor)!
+             self.mediaPinnedIcon = generateTintedImage(image: pinnedImage, color: .white)!
+             self.freePinnedIcon = generateTintedImage(image: pinnedImage, color: serviceColor.primaryText)!
++            self.incomingDateAndStatusAyuDeletedIcon = generateAyuDeletedIcon(size: pinnedImage.size, color: theme.message.incoming.secondaryTextColor)
++            self.outgoingDateAndStatusAyuDeletedIcon = generateAyuDeletedIcon(size: pinnedImage.size, color: theme.message.outgoing.secondaryTextColor)
++            self.mediaAyuDeletedIcon = generateAyuDeletedIcon(size: pinnedImage.size, color: .white)
++            self.freeAyuDeletedIcon = generateAyuDeletedIcon(size: pinnedImage.size, color: serviceColor.primaryText)
+             
+             let selfExpiringImage = UIImage(bundleImageName: "Chat/Message/SelfExpiring")!
+             self.incomingDateAndStatusSelfExpiringIcon = generateTintedImage(image: selfExpiringImage, color: theme.message.incoming.secondaryTextColor)!
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+index 6013f525..c620d1f2 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageBubbleItemNode/Sources/ChatMessageBubbleItemNode.swift
+@@ -4471,6 +4471,8 @@ public class ChatMessageBubbleItemNode: ChatMessageItemView, ChatMessagePreviewI
+         strongSelf.appliedForwardInfo = ChatMessageAppliedForwardInfo(messageId: item.content.firstMessage.id, source: forwardSource, authorSignature: forwardAuthorSignature)
+         strongSelf.updateAccessibilityData(accessibilityData)
+         strongSelf.disablesComments = disablesComments
++        // Личная сборка: сообщения, удалённые собеседником, показываются полупрозрачными.
++        strongSelf.mainContextSourceNode.contentNode.alpha = item.message.attributes.contains(where: { $0 is AyuDeletedMessageAttribute }) ? 0.55 : 1.0
+         
+         strongSelf.authorNameColor = authorNameColor
+         strongSelf.authorRank = authorRank
+diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/ChatMessageDateAndStatusNode.swift b/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/ChatMessageDateAndStatusNode.swift
+index 67774e5c..7fb77048 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/ChatMessageDateAndStatusNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/ChatMessageDateAndStatusNode.swift
+@@ -607,6 +607,23 @@ public class ChatMessageDateAndStatusNode: ASDisplayNode {
+             }
+             
+             var updatedDateText = arguments.dateText
++            var ayuDeleted = false
++            if updatedDateText.hasPrefix(ayuDeletedDateMarker) {
++                updatedDateText = String(updatedDateText.dropFirst(ayuDeletedDateMarker.count))
++                if arguments.replyCount == 0 {
++                    ayuDeleted = true
++                    switch arguments.type {
++                    case .BubbleIncoming:
++                        repliesImage = graphics.incomingDateAndStatusAyuDeletedIcon
++                    case .BubbleOutgoing:
++                        repliesImage = graphics.outgoingDateAndStatusAyuDeletedIcon
++                    case .ImageIncoming, .ImageOutgoing:
++                        repliesImage = graphics.mediaAyuDeletedIcon
++                    case .FreeIncoming, .FreeOutgoing:
++                        repliesImage = graphics.freeAyuDeletedIcon
++                    }
++                }
++            }
+             if arguments.edited {
+                 if let useEditedTimestamp = arguments.context.getAppConfigValue("message_primary_edited_date") as? Bool, useEditedTimestamp {
+                 } else {
+@@ -808,7 +825,7 @@ public class ChatMessageDateAndStatusNode: ASDisplayNode {
+                     reactionInset += 3.0
+                 }
+                 replyCountLayoutAndApply = layoutAndApply
+-            } else if arguments.isPinned {
++            } else if arguments.isPinned || ayuDeleted {
+                 reactionInset += 12.0
+             }
+             
 diff --git a/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift b/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift
-index bf71cb20..d31e1d8c 100644
+index bf71cb20..a74605ab 100644
 --- a/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift
 +++ b/submodules/TelegramUI/Components/Chat/ChatMessageDateAndStatusNode/Sources/StringForMessageTimestampStatus.swift
 @@ -163,7 +163,7 @@ public func stringForMessageTimestampStatus(
@@ -493,6 +1067,349 @@ index bf71cb20..d31e1d8c 100644
      if timestamp == scheduleWhenOnlineTimestamp {
          dateText = "         "
      }
+@@ -258,5 +258,12 @@ public func stringForMessageTimestampStatus(
+         }
+     }
+     
++    if message.attributes.contains(where: { $0 is AyuDeletedMessageAttribute }) {
++        dateText = ayuDeletedDateMarker + dateText
++    }
++    
+     return dateText
+ }
++
++/// Невидимый символ в начале текста времени: ChatMessageDateAndStatusNode убирает его и рисует значок корзины.
++public let ayuDeletedDateMarker = "\u{E0A0}"
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuSettingsController.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuSettingsController.swift
+new file mode 100644
+index 00000000..6841ad2a
+--- /dev/null
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuSettingsController.swift
+@@ -0,0 +1,235 @@
++import Foundation
++import UIKit
++import Display
++import SwiftSignalKit
++import TelegramCore
++import TelegramPresentationData
++import ItemListUI
++import AccountContext
++import PresentationDataUtils
++
++// Личная сборка: экран «Режим призрака» в Настройках.
++
++private final class AyuSettingsControllerArguments {
++    let toggle: (String, Bool) -> Void
++    let addException: () -> Void
++    let removeException: (EnginePeer.Id, String) -> Void
++
++    init(toggle: @escaping (String, Bool) -> Void, addException: @escaping () -> Void, removeException: @escaping (EnginePeer.Id, String) -> Void) {
++        self.toggle = toggle
++        self.addException = addException
++        self.removeException = removeException
++    }
++}
++
++private enum AyuSettingsEntry: ItemListNodeEntry {
++    case header(id: Int32, section: Int32, text: String)
++    case toggle(id: Int32, section: Int32, key: String, title: String, value: Bool, enabled: Bool)
++    case info(id: Int32, section: Int32, text: String)
++    case addException(id: Int32, section: Int32, title: String)
++    case exception(id: Int32, section: Int32, peerId: EnginePeer.Id, title: String)
++
++    var section: ItemListSectionId {
++        switch self {
++        case let .header(_, section, _), let .toggle(_, section, _, _, _, _), let .info(_, section, _), let .addException(_, section, _), let .exception(_, section, _, _):
++            return section
++        }
++    }
++
++    var stableId: Int32 {
++        switch self {
++        case let .header(id, _, _), let .toggle(id, _, _, _, _, _), let .info(id, _, _), let .addException(id, _, _), let .exception(id, _, _, _):
++            return id
++        }
++    }
++
++    static func ==(lhs: AyuSettingsEntry, rhs: AyuSettingsEntry) -> Bool {
++        switch lhs {
++        case let .header(id, section, text):
++            if case .header(id, section, text) = rhs {
++                return true
++            }
++            return false
++        case let .toggle(id, section, key, title, value, enabled):
++            if case .toggle(id, section, key, title, value, enabled) = rhs {
++                return true
++            }
++            return false
++        case let .info(id, section, text):
++            if case .info(id, section, text) = rhs {
++                return true
++            }
++            return false
++        case let .addException(id, section, title):
++            if case .addException(id, section, title) = rhs {
++                return true
++            }
++            return false
++        case let .exception(id, section, peerId, title):
++            if case .exception(id, section, peerId, title) = rhs {
++                return true
++            }
++            return false
++        }
++    }
++
++    static func <(lhs: AyuSettingsEntry, rhs: AyuSettingsEntry) -> Bool {
++        return lhs.stableId < rhs.stableId
++    }
++
++    func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
++        let arguments = arguments as! AyuSettingsControllerArguments
++        switch self {
++        case let .header(_, _, text):
++            return ItemListSectionHeaderItem(presentationData: presentationData, text: text, sectionId: self.section)
++        case let .toggle(_, _, key, title, value, enabled):
++            return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: title, value: value, enableInteractiveChanges: true, enabled: enabled, sectionId: self.section, style: .blocks, updated: { value in
++                arguments.toggle(key, value)
++            })
++        case let .info(_, _, text):
++            return ItemListTextItem(presentationData: presentationData, text: .plain(text), sectionId: self.section)
++        case let .addException(_, _, title):
++            return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: title, kind: .generic, alignment: .natural, sectionId: self.section, style: .blocks, action: {
++                arguments.addException()
++            })
++        case let .exception(_, _, peerId, title):
++            return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: title, kind: .neutral, alignment: .natural, sectionId: self.section, style: .blocks, action: {
++                arguments.removeException(peerId, title)
++            })
++        }
++    }
++}
++
++private func ayuSettingsEntries(exceptions: [(EnginePeer.Id, String)]) -> [AyuSettingsEntry] {
++    var entries: [AyuSettingsEntry] = []
++    let ghost = AyuSettings.ghostEnabled
++
++    entries.append(.header(id: 0, section: 0, text: "РЕЖИМ ПРИЗРАКА"))
++    entries.append(.toggle(id: 1, section: 0, key: "ghostEnabled", title: "Режим призрака", value: ghost, enabled: true))
++    entries.append(.toggle(id: 2, section: 0, key: "ghostRead", title: "Не отправлять «прочитано»", value: AyuSettings.ghostRead, enabled: ghost))
++    entries.append(.toggle(id: 3, section: 0, key: "ghostStories", title: "Смотреть истории незаметно", value: AyuSettings.ghostStories, enabled: ghost))
++    entries.append(.toggle(id: 4, section: 0, key: "ghostTyping", title: "Не отправлять «печатает»", value: AyuSettings.ghostTyping, enabled: ghost))
++    entries.append(.toggle(id: 5, section: 0, key: "ghostOnline", title: "Не показывать «в сети»", value: AyuSettings.ghostOnline, enabled: ghost))
++    entries.append(.info(id: 6, section: 0, text: "Режим быстро включается и выключается значком призрака в списке чатов. Когда вы отправляете сообщение, Telegram сам помечает чат прочитанным и на секунду показывает вас в сети."))
++
++    entries.append(.header(id: 10, section: 1, text: "ИСКЛЮЧЕНИЯ"))
++    entries.append(.addException(id: 11, section: 1, title: "Добавить чат…"))
++    var index: Int32 = 0
++    for (peerId, title) in exceptions {
++        entries.append(.exception(id: 100 + index, section: 1, peerId: peerId, title: title))
++        index += 1
++    }
++    entries.append(.info(id: 999, section: 1, text: "В этих чатах «прочитано», «печатает» и просмотр историй отправляются как обычно. Нажмите на чат, чтобы убрать его из списка. Статус «в сети» у Telegram общий для всех, исключения на него не действуют."))
++
++    entries.append(.header(id: 1000, section: 2, text: "СОХРАНЕНИЕ"))
++    entries.append(.toggle(id: 1001, section: 2, key: "saveDeleted", title: "Сохранять удалённые сообщения", value: AyuSettings.saveDeleted, enabled: true))
++    entries.append(.toggle(id: 1002, section: 2, key: "saveEdits", title: "Сохранять историю правок", value: AyuSettings.saveEdits, enabled: true))
++    entries.append(.toggle(id: 1003, section: 2, key: "savePrivateChatsOnly", title: "Только в личных чатах", value: AyuSettings.savePrivateChatsOnly, enabled: AyuSettings.saveDeleted || AyuSettings.saveEdits))
++    entries.append(.toggle(id: 1004, section: 2, key: "saveViewOnce", title: "Сохранять одноразовые медиа", value: AyuSettings.saveViewOnce, enabled: true))
++    entries.append(.info(id: 1005, section: 2, text: "Удалённые сообщения отмечаются значком корзины, прежние версии изменённых — в меню по долгому нажатию. Одноразовые медиа открываются сколько угодно раз; их можно сохранить в галерею или «Переслать копией»."))
++
++    entries.append(.header(id: 2000, section: 3, text: "ИНТЕРФЕЙС"))
++    entries.append(.toggle(id: 2001, section: 3, key: "showSeconds", title: "Секунды во времени сообщений", value: AyuSettings.showSeconds, enabled: true))
++    entries.append(.toggle(id: 2002, section: 3, key: "showPeerId", title: "ID и дата регистрации в профиле", value: AyuSettings.showPeerId, enabled: true))
++    entries.append(.toggle(id: 2003, section: 3, key: "confirmCalls", title: "Подтверждать звонки", value: AyuSettings.confirmCalls, enabled: true))
++
++    return entries
++}
++
++private func ayuApplyToggle(_ key: String, _ value: Bool) {
++    switch key {
++    case "ghostEnabled":
++        AyuSettings.ghostEnabled = value
++    case "ghostRead":
++        AyuSettings.ghostRead = value
++    case "ghostStories":
++        AyuSettings.ghostStories = value
++    case "ghostTyping":
++        AyuSettings.ghostTyping = value
++    case "ghostOnline":
++        AyuSettings.ghostOnline = value
++    case "saveDeleted":
++        AyuSettings.saveDeleted = value
++    case "saveEdits":
++        AyuSettings.saveEdits = value
++    case "savePrivateChatsOnly":
++        AyuSettings.savePrivateChatsOnly = value
++    case "saveViewOnce":
++        AyuSettings.saveViewOnce = value
++    case "showSeconds":
++        AyuSettings.showSeconds = value
++    case "showPeerId":
++        AyuSettings.showPeerId = value
++    case "confirmCalls":
++        AyuSettings.confirmCalls = value
++    default:
++        break
++    }
++}
++
++public func ayuSettingsController(context: AccountContext) -> ViewController {
++    var presentControllerImpl: ((ViewController) -> Void)?
++    var pushControllerImpl: ((ViewController) -> Void)?
++
++    let arguments = AyuSettingsControllerArguments(toggle: { key, value in
++        ayuApplyToggle(key, value)
++    }, addException: {
++        let controller = context.sharedContext.makePeerSelectionController(PeerSelectionControllerParams(context: context, filter: [.excludeSavedMessages, .excludeSecretChats], hasContactSelector: false, title: "Исключение"))
++        controller.peerSelected = { [weak controller] peer, _ in
++            controller?.dismiss()
++            AyuSettings.setGhostException(peer.id, true)
++        }
++        pushControllerImpl?(controller)
++    }, removeException: { peerId, title in
++        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++        presentControllerImpl?(textAlertController(
++            context: context,
++            title: title,
++            text: "Убрать этот чат из исключений режима призрака?",
++            actions: [
++                TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {}),
++                TextAlertAction(type: .destructiveAction, title: "Убрать", action: {
++                    AyuSettings.setGhostException(peerId, false)
++                })
++            ]
++        ))
++    })
++
++    let exceptions: Signal<[(EnginePeer.Id, String)], NoError> = AyuSettings.changes
++    |> mapToSignal { _ -> Signal<[(EnginePeer.Id, String)], NoError> in
++        let ids = AyuSettings.ghostExceptions.map { EnginePeer.Id($0) }
++        if ids.isEmpty {
++            return .single([])
++        }
++        return context.engine.data.subscribe(EngineDataMap(ids.map(TelegramEngine.EngineData.Item.Peer.Peer.init(id:))))
++        |> map { peers -> [(EnginePeer.Id, String)] in
++            let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++            var result: [(EnginePeer.Id, String)] = []
++            for id in ids {
++                if let maybePeer = peers[id], let peer = maybePeer {
++                    result.append((id, peer.displayTitle(strings: presentationData.strings, displayOrder: presentationData.nameDisplayOrder)))
++                } else {
++                    result.append((id, "Чат \(id.toInt64())"))
++                }
++            }
++            return result
++        }
++    }
++
++    let signal = combineLatest(context.sharedContext.presentationData, exceptions, AyuSettings.changes)
++    |> deliverOnMainQueue
++    |> map { presentationData, exceptions, _ -> (ItemListControllerState, (ItemListNodeState, Any)) in
++        let controllerState = ItemListControllerState(presentationData: ItemListPresentationData(presentationData), title: .text("Режим призрака"), leftNavigationButton: nil, rightNavigationButton: nil, backNavigationButton: ItemListBackButton(title: presentationData.strings.Common_Back))
++        let listState = ItemListNodeState(presentationData: ItemListPresentationData(presentationData), entries: ayuSettingsEntries(exceptions: exceptions), style: .blocks, animateChanges: false)
++        return (controllerState, (listState, arguments))
++    }
++
++    let controller = ItemListController(context: context, state: signal)
++    presentControllerImpl = { [weak controller] c in
++        controller?.present(c, in: .window(.root))
++    }
++    pushControllerImpl = { [weak controller] c in
++        (controller?.navigationController as? NavigationController)?.pushViewController(c)
++    }
++    return controller
++}
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+index 7dcf0dc0..c4aa5fb9 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoProfileItems.swift
+@@ -196,6 +196,15 @@ func infoItems(
+                 interaction.requestLayout(animated)
+             }))
+         }
++        // Личная сборка: ID пользователя и примерный год регистрации.
++        if AyuSettings.showPeerId {
++            let ayuUserId = user.id.id._internalGetInt64Value()
++            items[currentPeerInfoSection]!.append(PeerInfoScreenLabeledValueItem(id: 3010, label: "ID", rightLabel: ayuEstimatedRegistrationText(userId: ayuUserId), text: "\(ayuUserId)", textColor: .primary, action: { _, _ in
++                UIPasteboard.general.string = "\(ayuUserId)"
++            }, requestLayout: { animated in
++                interaction.requestLayout(animated)
++            }))
++        }
+         if let mainUsername = user.addressName {
+             var additionalUsernames: String?
+             let usernames = user.usernames.filter { $0.isActive && $0.username != mainUsername }
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
+index 939eafa5..e7f07505 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreen.swift
+@@ -196,6 +196,7 @@ enum PeerInfoSettingsSection {
+     case emojiStatus
+     case profileColor
+     case powerSaving
++    case ayuGhost
+     case businessSetup
+     case profile
+     case premiumManagement
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
+index fc2a50f5..46c9f2c4 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
+@@ -282,6 +282,8 @@ extension PeerInfoScreenNode {
+             self.headerNode.invokeDisplayPremiumIntro()
+         case .profileColor:
+             self.interaction.editingOpenNameColorSetup()
++        case .ayuGhost:
++            push(ayuSettingsController(context: self.context))
+         case .powerSaving:
+             push(energySavingSettingsScreen(context: self.context))
+         case .businessSetup:
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
+index db6637da..3a07fcfc 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift
+@@ -273,6 +273,9 @@ func settingsItems(data: PeerInfoScreenData?, context: AccountContext, presentat
+     items[.advanced]!.append(PeerInfoScreenDisclosureItem(id: 1, text: presentationData.strings.Settings_PrivacySettings, icon: PresentationResourcesSettings.security, action: {
+         interaction.openSettings(.privacyAndSecurity)
+     }))
++    items[.advanced]!.append(PeerInfoScreenDisclosureItem(id: 50, text: "Режим призрака", icon: PresentationResourcesSettings.security, action: {
++        interaction.openSettings(.ayuGhost)
++    }))
+     items[.advanced]!.append(PeerInfoScreenDisclosureItem(id: 2, text: presentationData.strings.Settings_ChatSettings, icon: PresentationResourcesSettings.dataAndStorage, action: {
+         interaction.openSettings(.dataAndStorage)
+     }))
+diff --git a/submodules/TelegramUI/Sources/AccountContext.swift b/submodules/TelegramUI/Sources/AccountContext.swift
+index fcb2d3ab..3ee90d03 100644
+--- a/submodules/TelegramUI/Sources/AccountContext.swift
++++ b/submodules/TelegramUI/Sources/AccountContext.swift
+@@ -1063,6 +1063,25 @@ public final class AccountContextImpl: AccountContext {
+     }
+     
+     public func requestCall(peerId: EnginePeer.Id, isVideo: Bool, completion: @escaping () -> Void) {
++        // Личная сборка: подтверждение перед звонком, чтобы не позвонить случайно.
++        if AyuSettings.confirmCalls {
++            let _ = (self.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
++            |> deliverOnMainQueue).start(next: { [weak self] peer in
++                guard let self else {
++                    return
++                }
++                let presentationData = self.sharedContext.currentPresentationData.with { $0 }
++                let name = peer?.compactDisplayTitle ?? ""
++                self.sharedContext.mainWindow?.present(textAlertController(context: self, title: isVideo ? "Видеозвонок" : "Звонок", text: name.isEmpty ? "Позвонить?" : "Позвонить \(name)?", actions: [TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {}), TextAlertAction(type: .defaultAction, title: "Позвонить", action: { [weak self] in
++                    self?.ayuPerformRequestCall(peerId: peerId, isVideo: isVideo, completion: completion)
++                })]), on: .root)
++            })
++            return
++        }
++        self.ayuPerformRequestCall(peerId: peerId, isVideo: isVideo, completion: completion)
++    }
++    
++    private func ayuPerformRequestCall(peerId: EnginePeer.Id, isVideo: Bool, completion: @escaping () -> Void) {
+         guard let callResult = self.sharedContext.callManager?.requestCall(context: self, peerId: peerId, isVideo: isVideo, endCurrentIfAny: false) else {
+             return
+         }
 diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
 index 6444271d..13ae6379 100644
 --- a/submodules/TelegramUI/Sources/AppDelegate.swift
@@ -507,3 +1424,74 @@ index 6444271d..13ae6379 100644
          
          let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
          self.buildConfig = buildConfig
+diff --git a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+index 43adb0dd..77f290d1 100644
+--- a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
++++ b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
+@@ -2156,6 +2156,66 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+             }
+         }
+ 
++        // Личная сборка: история правок и пересылка копии одноразового медиа.
++        let ayuEditHistory = message.ayuEditHistory
++        if !ayuEditHistory.isEmpty {
++            actions.append(.action(ContextMenuActionItem(text: "История изменений", icon: { theme in
++                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Edit"), color: theme.actionSheet.primaryTextColor)
++            }, action: { c, _ in
++                c?.dismiss(completion: {
++                    let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++                    let formatter = DateFormatter()
++                    formatter.dateFormat = "dd.MM.yyyy HH:mm:ss"
++                    var parts: [String] = []
++                    for entry in ayuEditHistory.reversed() {
++                        if entry.date > 0 {
++                            parts.append(formatter.string(from: Date(timeIntervalSince1970: TimeInterval(entry.date))) + "\n" + entry.text)
++                        } else {
++                            parts.append(entry.text)
++                        }
++                    }
++                    controllerInteraction.presentController(textAlertController(
++                        context: context,
++                        title: "Прежние версии",
++                        text: parts.joined(separator: "\n\n"),
++                        actions: [
++                            TextAlertAction(type: .genericAction, title: "Копировать", action: {
++                                UIPasteboard.general.string = parts.joined(separator: "\n\n")
++                            }),
++                            TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})
++                        ],
++                        actionLayout: .vertical
++                    ), nil)
++                })
++            })))
++        }
++        if message.ayuWasViewOnce {
++            actions.append(.action(ContextMenuActionItem(text: "Переслать копией", icon: { theme in
++                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.actionSheet.primaryTextColor)
++            }, action: { _, f in
++                f(.dismissWithoutContent)
++                
++                let controller = context.sharedContext.makePeerSelectionController(PeerSelectionControllerParams(context: context, filter: [.onlyWriteable, .excludeDisabled]))
++                controller.peerSelected = { [weak controller] peer, _ in
++                    controller?.dismiss()
++                    let _ = (ayuSendMediaCopy(account: context.account, message: message, toPeerId: peer.id)
++                    |> deliverOnMainQueue).startStandalone(next: { result in
++                        let text: String
++                        switch result {
++                        case .sent:
++                            text = "Копия отправлена"
++                        case .notDownloaded:
++                            text = "Сначала откройте медиа, чтобы оно скачалось"
++                        case .unsupported:
++                            text = "Это сообщение нельзя скопировать"
++                        }
++                        controllerInteraction.displayUndo(.info(title: nil, text: text, timeout: nil, customUndoText: nil))
++                    })
++                }
++                controllerInteraction.navigationController()?.pushViewController(controller)
++            })))
++        }
++
+         if hasEphemeralMessages {
+             if !actions.isEmpty {
+                 actions.append(.separator)

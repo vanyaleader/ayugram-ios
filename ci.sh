@@ -58,11 +58,14 @@ json.dump(config, open("build-system/ayu-configuration.json", "w"), indent=2)
 EOF
 set -x
 
-# Сборка
+# Сборка (кэш Bazel сохраняется между запусками и ускоряет повторные сборки)
+mkdir -p /Users/Shared/bazel-cache
+du -sh /Users/Shared/bazel-cache || true
 BUILD_NUMBER=$((30000 + ${GITHUB_RUN_NUMBER:-1}))
 python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
 python3 -u build-system/Make/Make.py \
   --bazelUserRoot="/private/var/tmp/_bazel_containerhost" \
+  --cacheDir=/Users/Shared/bazel-cache \
   build \
   --configurationPath="build-system/ayu-configuration.json" \
   --codesigningInformationPath=build-system/fake-codesigning \
