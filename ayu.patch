@@ -689,13 +689,15 @@ index 00000000..a339b66d
 +}
 diff --git a/submodules/TelegramCore/Sources/Ayu/AyuRoundResend.swift b/submodules/TelegramCore/Sources/Ayu/AyuRoundResend.swift
 new file mode 100644
-index 00000000..0d31b52c
+index 00000000..de72780f
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/Ayu/AyuRoundResend.swift
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,90 @@
 +import Foundation
 +import Postbox
 +import SwiftSignalKit
++internal import TelegramApi
++import MtProtoKit
 +
 +/// «Отправить как новый кружок»: собеседник видит «записывает видео» примерно столько, сколько
 +/// длится кружок, потом кружок уходит как обычное новое сообщение, без пометки «Переслано от».
@@ -1748,10 +1750,10 @@ index bf71cb20..a74605ab 100644
 +public let ayuDeletedDateMarker = "\u{E0A0}"
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuPeerInfoExtras.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuPeerInfoExtras.swift
 new file mode 100644
-index 00000000..99207a4b
+index 00000000..d9fd4e12
 --- /dev/null
 +++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuPeerInfoExtras.swift
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,91 @@
 +import Foundation
 +import UIKit
 +import PhotosUI
@@ -1785,7 +1787,8 @@ index 00000000..99207a4b
 +            // Файл живёт только внутри этого обработчика: копируем его к себе.
 +            var copiedURL: URL?
 +            if let url {
-+                let target = URL(fileURLWithPath: NSTemporaryDirectory() + "ayu-picked-\(Int64.random(in: 0 ... Int64.max)).\(url.pathExtension.isEmpty ? "mov" : url.pathExtension)")
++                let pathExtension = url.pathExtension.isEmpty ? "mov" : url.pathExtension
++                let target = URL(fileURLWithPath: NSTemporaryDirectory() + "ayu-picked-\(Int64.random(in: 0 ... Int64.max))." + pathExtension)
 +                if (try? FileManager.default.copyItem(at: url, to: target)) != nil {
 +                    copiedURL = target
 +                }
