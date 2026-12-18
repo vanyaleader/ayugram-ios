@@ -13,10 +13,10 @@ index 50927814..179c1175 100644
  )
  
 diff --git a/submodules/ChatListUI/Sources/ChatContextMenus.swift b/submodules/ChatListUI/Sources/ChatContextMenus.swift
-index 0d32e747..97b4996e 100644
+index 0d32e747..93f44a4d 100644
 --- a/submodules/ChatListUI/Sources/ChatContextMenus.swift
 +++ b/submodules/ChatListUI/Sources/ChatContextMenus.swift
-@@ -387,6 +387,15 @@ public func chatContextMenuItems(context: AccountContext, peerId: EnginePeer.Id,
+@@ -387,6 +387,57 @@ public func chatContextMenuItems(context: AccountContext, peerId: EnginePeer.Id,
                              }
                          }
                          
@@ -29,14 +29,109 @@ index 0d32e747..97b4996e 100644
 +                            })))
 +                        }
 +                        
++                        // Личная сборка: замок на чат (Face ID / код-пароль телефона).
++                        if !isSavedMessages {
++                            let isLocked = AyuSettings.isChatLocked(peerId)
++                            items.append(.action(ContextMenuActionItem(text: isLocked ? "Снять замок с чата" : "Закрыть чат на замок", icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Lock"), color: theme.contextMenu.primaryColor) }, action: { _, f in
++                                f(.default)
++                                if isLocked {
++                                    AyuChatLock.authenticate(reason: "Снять замок с чата", completion: { success in
++                                        if success {
++                                            AyuSettings.setChatLocked(peerId, false)
++                                        }
++                                    })
++                                } else {
++                                    AyuSettings.setChatLocked(peerId, true)
++                                    AyuSettings.relockAllChats()
++                                }
++                            })))
++                        }
++
++                        // Личная сборка: быстрые действия для своих каналов и групп.
++                        if case let .channel(channel) = peer, channel.flags.contains(.isCreator) || channel.adminRights != nil {
++                            items.append(.action(ContextMenuActionItem(text: "История действий", icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Info"), color: theme.contextMenu.primaryColor) }, action: { [weak chatListController] _, f in
++                                f(.default)
++                                let controller = context.sharedContext.makeChatRecentActionsController(context: context, peer: peer, adminPeerId: nil, starsState: nil)
++                                chatListController?.push(controller)
++                            })))
++                            if channel.hasPermission(.inviteMembers) {
++                                items.append(.action(ContextMenuActionItem(text: "Все заявки разом", icon: { theme in generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Groups"), color: theme.contextMenu.primaryColor) }, action: { [weak chatListController] _, f in
++                                    f(.default)
++                                    let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++                                    chatListController?.present(textAlertController(context: context, title: "Заявки на вступление", text: "Что сделать со всеми заявками в «\(peer.compactDisplayTitle)»?", actions: [
++                                        TextAlertAction(type: .defaultAction, title: "Принять все", action: {
++                                            let _ = ayuUpdateAllJoinRequests(account: context.account, peerId: peerId, approve: true).startStandalone()
++                                        }),
++                                        TextAlertAction(type: .destructiveAction, title: "Отклонить все", action: {
++                                            let _ = ayuUpdateAllJoinRequests(account: context.account, peerId: peerId, approve: false).startStandalone()
++                                        }),
++                                        TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {})
++                                    ], actionLayout: .vertical), in: .window(.root))
++                                })))
++                            }
++                        }
++
                          let archiveEnabled = !isSavedMessages && peerId != EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(777000)) && peerId == context.account.peerId
                          if let group = peerGroup {
                              if archiveEnabled {
 diff --git a/submodules/ChatListUI/Sources/ChatListController.swift b/submodules/ChatListUI/Sources/ChatListController.swift
-index 044aa755..f3d7a54c 100644
+index 044aa755..e39b81b8 100644
 --- a/submodules/ChatListUI/Sources/ChatListController.swift
 +++ b/submodules/ChatListUI/Sources/ChatListController.swift
-@@ -7183,11 +7183,33 @@ private final class ChatListLocationContext {
+@@ -1880,6 +1880,24 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+             case .archive:
+                 StoryContainerScreen.openArchivedStories(context: self.context, parentController: self, avatarNode: itemNode.avatarNode, sharedProgressDisposable: self.sharedOpenStoryProgressDisposable)
+             case let .peer(peerId):
++                if AyuSettings.avatarOpensProfile {
++                    // Личная сборка: аватарка открывает профиль, а не истории.
++                    let context = self.context
++                    let _ = (context.engine.data.get(TelegramEngine.EngineData.Item.Peer.Peer(id: peerId))
++                    |> deliverOnMainQueue).startStandalone(next: { [weak self] peer in
++                        guard let peer else {
++                            return
++                        }
++                        Task { @MainActor [weak self] in
++                            let controller = await context.sharedContext.makePeerInfoController(context: context, updatedPresentationData: nil, peer: peer, mode: .generic, avatarInitiallyExpanded: false, fromChat: false, requestsContext: nil)
++                            guard let self, let controller else {
++                                return
++                            }
++                            (self.navigationController as? NavigationController)?.pushViewController(controller)
++                        }
++                    })
++                    return
++                }
+                 StoryContainerScreen.openPeerStories(context: self.context, peerId: peerId, parentController: self, avatarNode: itemNode.avatarNode, sharedProgressDisposable: self.sharedOpenStoryProgressDisposable)
+             }
+         }
+@@ -1889,6 +1907,11 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+                 gesture?.cancel()
+                 return
+             }
++            // Личная сборка: у закрытого чата меню открывается без предпросмотра переписки.
++            var location = location
++            if location == nil, AyuChatLock.needsUnlock(peer.id) {
++                location = node.view.convert(CGPoint(x: node.bounds.midX, y: node.bounds.midY), to: nil)
++            }
+             
+             if case let .savedMessagesChats(parentPeerId) = strongSelf.location, case let .search(messageId) = source {
+                 // A search hit in a sub-chat list is the parent's sub-chat with the peer, as its rows are. A hit whose
+@@ -2058,7 +2081,14 @@ public class ChatListControllerImpl: TelegramBaseController, ChatListController,
+             if self.previewing {
+                 self.storiesReady.set(.single(true))
+             } else {
+-                self.storySubscriptionsDisposable = (self.context.engine.messages.storySubscriptions(isHidden: self.location == .chatList(groupId: .archive))
++                self.storySubscriptionsDisposable = (combineLatest(self.context.engine.messages.storySubscriptions(isHidden: self.location == .chatList(groupId: .archive)), AyuSettings.changes)
++                |> map { subscriptions, _ -> EngineStorySubscriptions in
++                    // Личная сборка: ряд историй можно спрятать в «Режиме призрака».
++                    if AyuSettings.hideStories {
++                        return EngineStorySubscriptions(accountItem: nil, items: [], hasMoreToken: nil)
++                    }
++                    return subscriptions
++                }
+                 |> deliverOnMainQueue).startStrict(next: { [weak self] rawStorySubscriptions in
+                     guard let self else {
+                         return
+@@ -7183,11 +7213,33 @@ private final class ChatListLocationContext {
      var proxyButton: NavigationBarComponent.Button?
      var storyButton: NavigationBarComponent.Button?
      
@@ -70,6 +165,33 @@ index 044aa755..f3d7a54c 100644
          #if !targetEnvironment(macCatalyst)
          if let storyButton = self.storyButton {
              result.append(storyButton)
+diff --git a/submodules/ChatListUI/Sources/Node/ChatListItem.swift b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
+index fda06c0c..6e60553c 100644
+--- a/submodules/ChatListUI/Sources/Node/ChatListItem.swift
++++ b/submodules/ChatListUI/Sources/Node/ChatListItem.swift
+@@ -3672,7 +3672,11 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                                 } else {
+                                     textColor = theme.titleColor
+                                 }
+-                                titleAttributedString = NSAttributedString(string: displayTitle, font: titleFont, textColor: textColor)
++                                var ayuDisplayTitle = displayTitle
++                                if AyuSettings.mutualBadge, case let .user(user) = itemPeer.peer, user.flags.contains(.mutualContact), user.id != item.context.account.peerId {
++                                    ayuDisplayTitle += " 🤝"
++                                }
++                                titleAttributedString = NSAttributedString(string: ayuDisplayTitle, font: titleFont, textColor: textColor)
+                                 
+                                 if case let .channel(channel) = itemPeer.peer, channel.flags.contains(.isMonoforum) {
+                                     titleBadgeText = item.presentationData.strings.ChatList_MonoforumLabel
+@@ -6481,6 +6485,9 @@ public class ChatListItemNode: ItemListRevealOptionsItemNode {
+                 isCommunity = true
+             }
+             var shouldHitTestAvatar = !isCommunity && self.avatarNode.storyStats != nil
++            if AyuSettings.avatarOpensProfile, !isCommunity, case .peer = item.content {
++                shouldHitTestAvatar = true
++            }
+             if case let .peer(peerData) = item.content, let peer = peerData.peer.peer, peer.containerPeerId != nil {
+                 shouldHitTestAvatar = true
+             }
 diff --git a/submodules/CloudData/Sources/CloudData.swift b/submodules/CloudData/Sources/CloudData.swift
 index 94b898dc..9a379916 100644
 --- a/submodules/CloudData/Sources/CloudData.swift
@@ -201,6 +323,66 @@ index 96c13360..0c65369b 100644
          cloudValue = list.compactMap { string -> Data? in
              guard let stringData = string.data(using: .utf8) else {
                  return nil
+diff --git a/submodules/TelegramCore/Sources/Ayu/AyuChatLock.swift b/submodules/TelegramCore/Sources/Ayu/AyuChatLock.swift
+new file mode 100644
+index 00000000..805f4b80
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Ayu/AyuChatLock.swift
+@@ -0,0 +1,54 @@
++import Foundation
++import Postbox
++import LocalAuthentication
++
++public enum AyuChatLock {
++    private static var observer: NSObjectProtocol?
++
++    /// После ухода приложения в фон все разблокированные чаты снова закрываются.
++    private static func installObserverIfNeeded() {
++        if AyuChatLock.observer != nil {
++            return
++        }
++        AyuChatLock.observer = NotificationCenter.default.addObserver(forName: Notification.Name(rawValue: "UIApplicationDidEnterBackgroundNotification"), object: nil, queue: OperationQueue.main, using: { _ in
++            AyuSettings.relockAllChats()
++        })
++    }
++
++    /// Face ID / Touch ID, при неудаче — код-пароль телефона. completion вызывается на главном потоке.
++    public static func authenticate(reason: String, completion: @escaping (Bool) -> Void) {
++        AyuChatLock.installObserverIfNeeded()
++        let context = LAContext()
++        var error: NSError?
++        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
++            // На телефоне без код-пароля защищать нечем: пускаем как обычно.
++            completion(true)
++            return
++        }
++        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason, reply: { success, _ in
++            DispatchQueue.main.async {
++                completion(success)
++            }
++        })
++    }
++
++    /// Нужна ли разблокировка, чтобы открыть этот чат.
++    public static func needsUnlock(_ peerId: PeerId) -> Bool {
++        AyuChatLock.installObserverIfNeeded()
++        return AyuSettings.isChatLocked(peerId) && !AyuSettings.isChatUnlocked(peerId)
++    }
++
++    /// Открыть чат после проверки (или сразу, если замка нет).
++    public static func unlockIfNeeded(_ peerId: PeerId, completion: @escaping () -> Void) {
++        if !AyuChatLock.needsUnlock(peerId) {
++            completion()
++            return
++        }
++        AyuChatLock.authenticate(reason: "Откройте закрытый чат", completion: { success in
++            if success {
++                AyuSettings.markChatUnlocked(peerId)
++                completion()
++            }
++        })
++    }
++}
 diff --git a/submodules/TelegramCore/Sources/Ayu/AyuMediaCopy.swift b/submodules/TelegramCore/Sources/Ayu/AyuMediaCopy.swift
 new file mode 100644
 index 00000000..dbf63184
@@ -270,12 +452,341 @@ index 00000000..dbf63184
 +        }
 +    }
 +}
+diff --git a/submodules/TelegramCore/Sources/Ayu/AyuOutgoing.swift b/submodules/TelegramCore/Sources/Ayu/AyuOutgoing.swift
+new file mode 100644
+index 00000000..be9643ea
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Ayu/AyuOutgoing.swift
+@@ -0,0 +1,137 @@
++import Foundation
++import Postbox
++import ImageIO
++
++/// Стиль, которым автоматически оформляются все твои текстовые сообщения.
++public enum AyuTextStyle: Int32, CaseIterable {
++    case none = 0
++    case bold = 1
++    case italic = 2
++    case monospace = 3
++    case spoiler = 4
++    case underline = 5
++    case strikethrough = 6
++
++    public var title: String {
++        switch self {
++        case .none: return "Выключен"
++        case .bold: return "Жирный"
++        case .italic: return "Курсив"
++        case .monospace: return "Моноширинный"
++        case .spoiler: return "Спойлер"
++        case .underline: return "Подчёркнутый"
++        case .strikethrough: return "Зачёркнутый"
++        }
++    }
++
++    var entityType: MessageTextEntityType? {
++        switch self {
++        case .none: return nil
++        case .bold: return .Bold
++        case .italic: return .Italic
++        case .monospace: return .Code
++        case .spoiler: return .Spoiler
++        case .underline: return .Underline
++        case .strikethrough: return .Strikethrough
++        }
++    }
++}
++
++/// Последняя обработка исходящих сообщений перед постановкой в очередь:
++/// автостиль текста и очистка метаданных фото, отправленных файлом.
++func ayuTransformOutgoing(account: Account, messages: [EnqueueMessage]) -> [EnqueueMessage] {
++    let style = AyuSettings.textStyle
++    let strip = AyuSettings.stripMetadata
++    if style == .none && !strip {
++        return messages
++    }
++    return messages.map { message -> EnqueueMessage in
++        guard case let .message(text, originalAttributes, inlineStickers, originalMediaReference, threadId, replyToMessageId, replyToStoryId, localGroupingKey, correlationId, bubbleUpEmojiOrStickersets) = message else {
++            return message
++        }
++        var attributes = originalAttributes
++        var mediaReference = originalMediaReference
++
++        if let entityType = style.entityType, !text.isEmpty, !text.hasPrefix("/") {
++            let length = (text as NSString).length
++            var entities: [MessageTextEntity] = []
++            var entitiesIndex: Int?
++            for i in 0 ..< attributes.count {
++                if let attribute = attributes[i] as? TextEntitiesMessageAttribute {
++                    entities = attribute.entities
++                    entitiesIndex = i
++                    break
++                }
++            }
++            entities.append(MessageTextEntity(range: 0 ..< length, type: entityType))
++            let updated = TextEntitiesMessageAttribute(entities: entities)
++            if let entitiesIndex {
++                attributes[entitiesIndex] = updated
++            } else {
++                attributes.append(updated)
++            }
++        }
++
++        if strip, let reference = mediaReference, case let .standalone(media) = reference, let file = media as? TelegramMediaFile {
++            if let strippedFile = ayuStripImageMetadata(account: account, file: file) {
++                mediaReference = .standalone(media: strippedFile)
++            }
++        }
++
++        return .message(text: text, attributes: attributes, inlineStickers: inlineStickers, mediaReference: mediaReference, threadId: threadId, replyToMessageId: replyToMessageId, replyToStoryId: replyToStoryId, localGroupingKey: localGroupingKey, correlationId: correlationId, bubbleUpEmojiOrStickersets: bubbleUpEmojiOrStickersets)
++    }
++}
++
++/// Копирует фото без EXIF/XMP/GPS (без пережатия) и возвращает файл с новым ресурсом.
++/// Сжатые фото Telegram и так отправляет без метаданных; это нужно для фото, отправленных файлом.
++private func ayuStripImageMetadata(account: Account, file: TelegramMediaFile) -> TelegramMediaFile? {
++    let mimeType = file.mimeType.lowercased()
++    guard mimeType == "image/jpeg" || mimeType == "image/jpg" || mimeType == "image/png" || mimeType == "image/heic" else {
++        return nil
++    }
++    let sourcePath: String?
++    if let resource = file.resource as? LocalFileReferenceMediaResource {
++        sourcePath = resource.localFilePath
++    } else if file.resource is LocalFileMediaResource {
++        sourcePath = account.postbox.mediaBox.completedResourcePath(file.resource)
++    } else {
++        sourcePath = nil
++    }
++    guard let sourcePath, let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: sourcePath) as CFURL, nil), let type = CGImageSourceGetType(source) else {
++        return nil
++    }
++    let output = NSMutableData()
++    guard let destination = CGImageDestinationCreateWithData(output as CFMutableData, type, 1, nil) else {
++        return nil
++    }
++    let options: [CFString: Any] = [
++        kCGImageDestinationMetadata: CGImageMetadataCreateMutable(),
++        kCGImageDestinationMergeMetadata: false,
++        kCGImageMetadataShouldExcludeXMP: true,
++        kCGImageMetadataShouldExcludeGPS: true
++    ]
++    var error: Unmanaged<CFError>?
++    if !CGImageDestinationCopyImageSource(destination, source, options as CFDictionary, &error) {
++        // Если без пережатия не вышло, пересохраняем картинку без свойств.
++        guard let freshDestination = CGImageDestinationCreateWithData(output as CFMutableData, type, 1, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
++            return nil
++        }
++        output.length = 0
++        let orientation = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyOrientation]
++        var properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.95]
++        if let orientation {
++            properties[kCGImagePropertyOrientation] = orientation
++        }
++        CGImageDestinationAddImage(freshDestination, image, properties as CFDictionary)
++        if !CGImageDestinationFinalize(freshDestination) {
++            return nil
++        }
++    }
++    let data = output as Data
++    if data.isEmpty {
++        return nil
++    }
++    let resource = LocalFileMediaResource(fileId: Int64.random(in: Int64.min ... Int64.max), size: Int64(data.count))
++    account.postbox.mediaBox.storeResourceData(resource.id, data: data, synchronous: true)
++    return file.withUpdatedResource(resource).withUpdatedSize(Int64(data.count))
++}
+diff --git a/submodules/TelegramCore/Sources/Ayu/AyuRoundGallery.swift b/submodules/TelegramCore/Sources/Ayu/AyuRoundGallery.swift
+new file mode 100644
+index 00000000..a339b66d
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Ayu/AyuRoundGallery.swift
+@@ -0,0 +1,86 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++import AVFoundation
++
++/// «Кружок из галереи»: видео обрезается по центру до квадрата, укорачивается до 60 секунд
++/// и отправляется как обычный кружок.
++public func ayuSendVideoAsRound(account: Account, sourceURL: URL, toPeerId: PeerId) -> Signal<Bool, NoError> {
++    return Signal<Bool, NoError> { subscriber in
++        let asset = AVURLAsset(url: sourceURL)
++        guard let track = asset.tracks(withMediaType: .video).first else {
++            subscriber.putNext(false)
++            subscriber.putCompletion()
++            return EmptyDisposable
++        }
++
++        // Размер кадра с учётом поворота (видео с iPhone часто хранится повёрнутым).
++        let transform = track.preferredTransform
++        let natural = track.naturalSize.applying(transform)
++        let width = abs(natural.width)
++        let height = abs(natural.height)
++        let side = min(width, height)
++        let outputSide: CGFloat = 384.0
++
++        let duration = min(CMTimeGetSeconds(asset.duration), 60.0)
++        if side <= 0.0 || duration <= 0.0 {
++            subscriber.putNext(false)
++            subscriber.putCompletion()
++            return EmptyDisposable
++        }
++
++        let instruction = AVMutableVideoCompositionInstruction()
++        instruction.timeRange = CMTimeRange(start: .zero, duration: CMTime(seconds: duration, preferredTimescale: 600))
++        let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: track)
++        let scale = outputSide / side
++        let offsetX = (width - side) / 2.0
++        let offsetY = (height - side) / 2.0
++        var finalTransform = transform
++        // Поворот может сдвинуть кадр в отрицательные координаты: возвращаем его на место.
++        let rotatedRect = CGRect(origin: .zero, size: track.naturalSize).applying(transform)
++        finalTransform = finalTransform.concatenating(CGAffineTransform(translationX: -rotatedRect.minX - offsetX, y: -rotatedRect.minY - offsetY))
++        finalTransform = finalTransform.concatenating(CGAffineTransform(scaleX: scale, y: scale))
++        layerInstruction.setTransform(finalTransform, at: .zero)
++        instruction.layerInstructions = [layerInstruction]
++
++        let composition = AVMutableVideoComposition()
++        composition.renderSize = CGSize(width: outputSide, height: outputSide)
++        let frameRate = track.nominalFrameRate > 0.0 ? min(track.nominalFrameRate, 30.0) : 30.0
++        composition.frameDuration = CMTime(value: 1, timescale: CMTimeScale(frameRate))
++        composition.instructions = [instruction]
++
++        guard let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetMediumQuality) else {
++            subscriber.putNext(false)
++            subscriber.putCompletion()
++            return EmptyDisposable
++        }
++        let outputPath = NSTemporaryDirectory() + "ayu-round-\(Int64.random(in: 0 ... Int64.max)).mp4"
++        export.outputURL = URL(fileURLWithPath: outputPath)
++        export.outputFileType = .mp4
++        export.videoComposition = composition
++        export.timeRange = instruction.timeRange
++        export.shouldOptimizeForNetworkUse = true
++
++        let sendDisposable = MetaDisposable()
++        export.exportAsynchronously {
++            guard export.status == .completed else {
++                subscriber.putNext(false)
++                subscriber.putCompletion()
++                return
++            }
++            let size = (try? FileManager.default.attributesOfItem(atPath: outputPath)[.size] as? NSNumber)?.int64Value
++            let resource = LocalFileReferenceMediaResource(localFilePath: outputPath, randomId: Int64.random(in: Int64.min ... Int64.max), isUniquelyReferencedTemporaryFile: true, size: size)
++            let file = TelegramMediaFile(fileId: MediaId(namespace: Namespaces.Media.LocalFile, id: Int64.random(in: Int64.min ... Int64.max)), partialReference: nil, resource: resource, previewRepresentations: [], videoThumbnails: [], immediateThumbnailData: nil, mimeType: "video/mp4", size: size, attributes: [.Video(duration: duration, size: PixelDimensions(width: Int32(outputSide), height: Int32(outputSide)), flags: [.instantRoundVideo, .supportsStreaming], preloadSize: nil, coverTime: nil, videoCodec: nil)], alternativeRepresentations: [])
++            let message = EnqueueMessage.message(text: "", attributes: [], inlineStickers: [:], mediaReference: .standalone(media: file), threadId: nil, replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])
++            sendDisposable.set(enqueueMessages(account: account, peerId: toPeerId, messages: [message]).start(next: { _ in
++                subscriber.putNext(true)
++                subscriber.putCompletion()
++            }))
++        }
++
++        return ActionDisposable {
++            export.cancelExport()
++            sendDisposable.dispose()
++        }
++    }
++}
+diff --git a/submodules/TelegramCore/Sources/Ayu/AyuRoundResend.swift b/submodules/TelegramCore/Sources/Ayu/AyuRoundResend.swift
+new file mode 100644
+index 00000000..0d31b52c
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Ayu/AyuRoundResend.swift
+@@ -0,0 +1,88 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++
++/// «Отправить как новый кружок»: собеседник видит «записывает видео» примерно столько, сколько
++/// длится кружок, потом кружок уходит как обычное новое сообщение, без пометки «Переслано от».
++/// Файл не загружается заново: сервер получает ссылку на уже загруженное видео.
++public func ayuResendRoundVideo(account: Account, message: Message, toPeerId: PeerId) -> Signal<Bool, NoError> {
++    var roundFile: TelegramMediaFile?
++    for media in message.media {
++        if let file = media as? TelegramMediaFile, file.isInstantVideo {
++            roundFile = file
++            break
++        }
++    }
++    guard let file = roundFile else {
++        return .single(false)
++    }
++
++    var duration: Double = 5.0
++    for attribute in file.attributes {
++        if case let .Video(value, _, _, _, _, _) = attribute, value > 0.0 {
++            duration = value
++        }
++    }
++    // Не держим «записывает» дольше минуты: столько длится самый длинный кружок.
++    let recordingTime = max(2.0, min(duration, 60.0))
++
++    let space = PeerActivitySpace(peerId: toPeerId, category: .global)
++    let messageReference = MessageReference(message)
++    let enqueued = EnqueueMessage.message(text: "", attributes: [], inlineStickers: [:], mediaReference: .message(message: messageReference, media: file), threadId: nil, replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])
++
++    return Signal<Bool, NoError> { subscriber in
++        AyuSettings.setActivityForced(toPeerId, true)
++        account.updateLocalInputActivity(peerId: space, activity: .recordingInstantVideo, isPresent: true)
++
++        let sendDisposable = MetaDisposable()
++        let timer = SwiftSignalKit.Timer(timeout: recordingTime, repeat: false, completion: {
++            account.updateLocalInputActivity(peerId: space, activity: .recordingInstantVideo, isPresent: false)
++            sendDisposable.set((enqueueMessages(account: account, peerId: toPeerId, messages: [enqueued])
++            |> deliverOnMainQueue).start(next: { _ in
++                AyuSettings.setActivityForced(toPeerId, false)
++                subscriber.putNext(true)
++                subscriber.putCompletion()
++            }))
++        }, queue: Queue.mainQueue())
++        timer.start()
++
++        return ActionDisposable {
++            timer.invalidate()
++            sendDisposable.dispose()
++        }
++    }
++}
++
++/// «Изменить и отправить»: новое сообщение со своим текстом и тем же фото/видео/файлом,
++/// без пометок «Переслано от» и «изменено».
++public func ayuSendAsNew(account: Account, message: Message, text: String, toPeerId: PeerId) -> Signal<Bool, NoError> {
++    var mediaReference: AnyMediaReference?
++    for media in message.media {
++        if media is TelegramMediaImage || media is TelegramMediaFile {
++            mediaReference = .message(message: MessageReference(message), media: media)
++            break
++        }
++    }
++    if mediaReference == nil && text.isEmpty {
++        return .single(false)
++    }
++    let enqueued = EnqueueMessage.message(text: text, attributes: [], inlineStickers: [:], mediaReference: mediaReference, threadId: nil, replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])
++    return enqueueMessages(account: account, peerId: toPeerId, messages: [enqueued])
++    |> map { _ -> Bool in
++        return true
++    }
++}
++
++/// Принять или отклонить все заявки на вступление в группу/канал одним запросом.
++public func ayuUpdateAllJoinRequests(account: Account, peerId: PeerId, approve: Bool) -> Signal<Never, NoError> {
++    return account.postbox.transaction { transaction -> Signal<Never, NoError> in
++        guard let peer = transaction.getPeer(peerId), let inputPeer = apiInputPeer(peer) else {
++            return .complete()
++        }
++        let flags: Int32 = approve ? (1 << 0) : 0
++        return account.network.request(Api.functions.messages.hideAllChatJoinRequests(flags: flags, peer: inputPeer, link: nil))
++        |> retryRequest
++        |> ignoreValues
++    }
++    |> switchToLatest
++}
 diff --git a/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift b/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift
 new file mode 100644
-index 00000000..2941d505
+index 00000000..6dd86146
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift
-@@ -0,0 +1,421 @@
+@@ -0,0 +1,564 @@
 +import Foundation
 +import Postbox
 +import SwiftSignalKit
@@ -372,7 +883,25 @@ index 00000000..2941d505
 +
 +    /// Скрывать ли «печатает» в этом чате.
 +    public static func hidesTyping(_ peerId: PeerId) -> Bool {
++        if AyuSettings.forcedActivityPeers.with({ $0.contains(peerId) }) {
++            return false
++        }
 +        return AyuSettings.ghostEnabled && AyuSettings.ghostTyping && !AyuSettings.isGhostException(peerId)
++    }
++
++    /// Чаты, где «записывает видео» показывается даже в режиме призрака (пока отправляется кружок).
++    private static let forcedActivityPeers = Atomic<Set<PeerId>>(value: Set())
++
++    public static func setActivityForced(_ peerId: PeerId, _ value: Bool) {
++        let _ = AyuSettings.forcedActivityPeers.modify { current in
++            var current = current
++            if value {
++                current.insert(peerId)
++            } else {
++                current.remove(peerId)
++            }
++            return current
++        }
 +    }
 +
 +    /// Скрывать ли просмотр историй этого человека или канала.
@@ -436,6 +965,92 @@ index 00000000..2941d505
 +    public static var showPeerId: Bool {
 +        get { return flag("ayu.showPeerId") }
 +        set { setFlag("ayu.showPeerId", newValue) }
++    }
++
++    /// Не отправлять «прочитано» в личке с теми, кого нет в контактах, пока сам не ответишь.
++    public static var strangerNoRead: Bool {
++        get { return flag("ayu.strangerNoRead", default: false) }
++        set { setFlag("ayu.strangerNoRead", newValue) }
++    }
++
++    /// Убирать EXIF/XMP/GPS из фото, отправленных файлом.
++    public static var stripMetadata: Bool {
++        get { return flag("ayu.stripMetadata") }
++        set { setFlag("ayu.stripMetadata", newValue) }
++    }
++
++    /// Автостиль текста исходящих сообщений.
++    public static var textStyle: AyuTextStyle {
++        get { return AyuTextStyle(rawValue: Int32(UserDefaults.standard.integer(forKey: "ayu.textStyle"))) ?? .none }
++        set {
++            UserDefaults.standard.set(Int(newValue.rawValue), forKey: "ayu.textStyle")
++            AyuSettings.notifyChanged()
++        }
++    }
++
++    /// Спрятать ряд историй над списком чатов.
++    public static var hideStories: Bool {
++        get { return flag("ayu.hideStories", default: false) }
++        set { setFlag("ayu.hideStories", newValue) }
++    }
++
++    /// Значок 🤝 у взаимных контактов в списке чатов.
++    public static var mutualBadge: Bool {
++        get { return flag("ayu.mutualBadge") }
++        set { setFlag("ayu.mutualBadge", newValue) }
++    }
++
++    /// Нажатие на аватарку в списке чатов открывает профиль.
++    public static var avatarOpensProfile: Bool {
++        get { return flag("ayu.avatarOpensProfile", default: false) }
++        set { setFlag("ayu.avatarOpensProfile", newValue) }
++    }
++
++    /// Кружки по умолчанию снимаются задней камерой.
++    public static var roundBackCamera: Bool {
++        get { return flag("ayu.roundBackCamera", default: false) }
++        set { setFlag("ayu.roundBackCamera", newValue) }
++    }
++
++    // MARK: Замок на чаты
++
++    public static var lockedChats: [Int64] {
++        get { return (UserDefaults.standard.array(forKey: "ayu.lockedChats") as? [NSNumber])?.map { $0.int64Value } ?? [] }
++        set {
++            UserDefaults.standard.set(newValue.map { NSNumber(value: $0) }, forKey: "ayu.lockedChats")
++            AyuSettings.notifyChanged()
++        }
++    }
++
++    public static func isChatLocked(_ peerId: PeerId) -> Bool {
++        return AyuSettings.lockedChats.contains(peerId.toInt64())
++    }
++
++    public static func setChatLocked(_ peerId: PeerId, _ value: Bool) {
++        var list = AyuSettings.lockedChats.filter { $0 != peerId.toInt64() }
++        if value {
++            list.append(peerId.toInt64())
++        }
++        AyuSettings.lockedChats = list
++    }
++
++    /// Чаты, разблокированные до ухода приложения в фон.
++    private static let unlockedChats = Atomic<Set<PeerId>>(value: Set())
++
++    public static func isChatUnlocked(_ peerId: PeerId) -> Bool {
++        return AyuSettings.unlockedChats.with { $0.contains(peerId) }
++    }
++
++    public static func markChatUnlocked(_ peerId: PeerId) {
++        let _ = AyuSettings.unlockedChats.modify { current in
++            var current = current
++            current.insert(peerId)
++            return current
++        }
++    }
++
++    public static func relockAllChats() {
++        let _ = AyuSettings.unlockedChats.swap(Set())
 +    }
 +
 +    /// Есть ли у приложения права на iCloud. При установке через бесплатный Apple ID их нет,
@@ -697,8 +1312,59 @@ index 00000000..2941d505
 +    }
 +    return "≈ \(Int(year)) г."
 +}
++
++/// Личка с незнакомцем (не контакт, не бот), где ты ещё ничего не писал.
++func ayuIsUnansweredStranger(transaction: Transaction, peerId: PeerId) -> Bool {
++    guard peerId.namespace == Namespaces.Peer.CloudUser, let user = transaction.getPeer(peerId) as? TelegramUser else {
++        return false
++    }
++    if user.botInfo != nil || user.flags.contains(.isSupport) || transaction.isPeerContact(peerId: peerId) {
++        return false
++    }
++    var answered = false
++    transaction.scanTopMessages(peerId: peerId, namespace: Namespaces.Message.Cloud, limit: 500, { message in
++        if !message.flags.contains(.Incoming) {
++            answered = true
++            return false
++        }
++        return true
++    })
++    return !answered
++}
++
++/// Как ayuGhost, но ещё скрывает «прочитано» в личке с незнакомцами, пока ты не ответил.
++func ayuGhostRead<T>(postbox: Postbox, peerId: PeerId, _ request: Signal<T, MTRpcError>) -> Signal<T, MTRpcError> {
++    if AyuSettings.hidesRead(peerId) {
++        return .fail(MTRpcError(errorCode: 400, errorDescription: "AYU_GHOST"))
++    }
++    if !AyuSettings.strangerNoRead || peerId.namespace != Namespaces.Peer.CloudUser || AyuSettings.isGhostException(peerId) {
++        return request
++    }
++    return postbox.transaction { transaction -> Bool in
++        return ayuIsUnansweredStranger(transaction: transaction, peerId: peerId)
++    }
++    |> castError(MTRpcError.self)
++    |> mapToSignal { hide -> Signal<T, MTRpcError> in
++        if hide {
++            return .fail(MTRpcError(errorCode: 400, errorDescription: "AYU_GHOST"))
++        }
++        return request
++    }
++}
+diff --git a/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift b/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
+index 3c5082c5..893ce612 100644
+--- a/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
++++ b/submodules/TelegramCore/Sources/PendingMessages/EnqueueMessage.swift
+@@ -772,6 +772,7 @@ private func opportunisticallyTransformOutgoingMedia(network: Network, postbox:
+ }
+ 
+ public func enqueueMessages(account: Account, peerId: PeerId, messages: [EnqueueMessage]) -> Signal<[MessageId?], NoError> {
++    let messages = ayuTransformOutgoing(account: account, messages: messages)
+     let scheduledBatch = messages.allSatisfy { message in
+         message.attributes.contains { attribute in
+             guard let schedule = attribute as? OutgoingScheduleInfoMessageAttribute else { return false }
 diff --git a/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift b/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
-index 737a85f0..cdd2a455 100644
+index 737a85f0..d72e49bd 100644
 --- a/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
 +++ b/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
 @@ -163,12 +163,12 @@ private func syncCorePeerReadPush(postbox: Postbox, network: Network, peerId: Pe
@@ -712,7 +1378,7 @@ index 737a85f0..cdd2a455 100644
                  }
              default:
 -                read = syncCoreReadStateRequest(network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId)))
-+                read = syncCoreReadStateRequest(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId))))
++                read = syncCoreReadStateRequest(ayuGhostRead(postbox: postbox, peerId: peerId, network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId))))
                  |> map { result -> Void in
                      switch result {
                      case let .affectedMessages(affectedMessagesData):
@@ -924,7 +1590,7 @@ index 3568525f..40d26b06 100644
                  if let videoTimestamp {
                      attributes.append(ForwardVideoTimestampAttribute(timestamp: videoTimestamp))
 diff --git a/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift b/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
-index ab537004..4dad4fdc 100644
+index ab537004..771630ad 100644
 --- a/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
 +++ b/submodules/TelegramCore/Sources/State/SynchronizePeerReadState.swift
 @@ -326,7 +326,7 @@ private func pushPeerReadState(network: Network, postbox: Postbox, stateManager:
@@ -941,7 +1607,7 @@ index ab537004..4dad4fdc 100644
                  case let .idBased(maxIncomingReadId, _, _, _, markedUnread):
                      // A transient error is asked again with the backoff; a definite answer ends the push, logged (R-1).
 -                    var pushSignal: Signal<Void, NoError> = readStateRequestRetryingTransientErrors(network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId)), describe: { "\(peerId): messages.readHistory(\(maxIncomingReadId))" })
-+                    var pushSignal: Signal<Void, NoError> = readStateRequestRetryingTransientErrors(ayuGhost(AyuSettings.hidesRead(peerId), network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId))), describe: { "\(peerId): messages.readHistory(\(maxIncomingReadId))" })
++                    var pushSignal: Signal<Void, NoError> = readStateRequestRetryingTransientErrors(ayuGhostRead(postbox: postbox, peerId: peerId, network.request(Api.functions.messages.readHistory(peer: inputPeer, maxId: maxIncomingReadId))), describe: { "\(peerId): messages.readHistory(\(maxIncomingReadId))" })
                      |> mapToSignal { result -> Signal<Void, NoError> in
                          if let result = result {
                              switch result {
@@ -1080,12 +1746,108 @@ index bf71cb20..a74605ab 100644
 +
 +/// Невидимый символ в начале текста времени: ChatMessageDateAndStatusNode убирает его и рисует значок корзины.
 +public let ayuDeletedDateMarker = "\u{E0A0}"
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuPeerInfoExtras.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuPeerInfoExtras.swift
+new file mode 100644
+index 00000000..99207a4b
+--- /dev/null
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuPeerInfoExtras.swift
+@@ -0,0 +1,90 @@
++import Foundation
++import UIKit
++import PhotosUI
++import UniformTypeIdentifiers
++import Display
++import SwiftSignalKit
++import TelegramCore
++import AccountContext
++import UndoUI
++
++/// Выбор видео из «Фото» без запроса доступа ко всей галерее.
++final class AyuVideoPickerDelegate: NSObject, PHPickerViewControllerDelegate {
++    private let completion: (URL?) -> Void
++    private var selfReference: AyuVideoPickerDelegate?
++
++    init(completion: @escaping (URL?) -> Void) {
++        self.completion = completion
++        super.init()
++        self.selfReference = self
++    }
++
++    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
++        picker.dismiss(animated: true, completion: nil)
++        let completion = self.completion
++        self.selfReference = nil
++        guard let provider = results.first?.itemProvider, provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) else {
++            completion(nil)
++            return
++        }
++        provider.loadFileRepresentation(forTypeIdentifier: UTType.movie.identifier, completionHandler: { url, _ in
++            // Файл живёт только внутри этого обработчика: копируем его к себе.
++            var copiedURL: URL?
++            if let url {
++                let target = URL(fileURLWithPath: NSTemporaryDirectory() + "ayu-picked-\(Int64.random(in: 0 ... Int64.max)).\(url.pathExtension.isEmpty ? "mov" : url.pathExtension)")
++                if (try? FileManager.default.copyItem(at: url, to: target)) != nil {
++                    copiedURL = target
++                }
++            }
++            DispatchQueue.main.async {
++                completion(copiedURL)
++            }
++        })
++    }
++}
++
++extension PeerInfoScreenNode {
++    /// «К первому сообщению»: открыть чат на самом первом сообщении.
++    func ayuOpenFirstMessage() {
++        guard let navigationController = self.controller?.navigationController as? NavigationController, let peer = self.data?.chatPeer else {
++            return
++        }
++        let context = self.context
++        let enginePeer = peer
++        let _ = (context.engine.messages.searchMessageIdByTimestamp(peerId: enginePeer.id, threadId: nil, timestamp: 1)
++        |> deliverOnMainQueue).startStandalone(next: { [weak self] messageId in
++            guard let messageId else {
++                self?.controller?.present(UndoOverlayController(presentationData: context.sharedContext.currentPresentationData.with { $0 }, content: .info(title: nil, text: "Не удалось найти первое сообщение", timeout: nil, customUndoText: nil), elevatedLayout: false, action: { _ in return false }), in: .current)
++                return
++            }
++            context.sharedContext.navigateToChatController(NavigateToChatControllerParams(navigationController: navigationController, context: context, chatLocation: .peer(enginePeer), subject: .message(id: .id(messageId), highlight: ChatControllerSubject.MessageHighlight(quote: nil), timecode: nil, setupReply: false), keepStack: .always, useExisting: true))
++        })
++    }
++
++    /// «Кружок из галереи»: выбрать видео и отправить его кружком в этот чат.
++    func ayuSendRoundFromGallery() {
++        guard let controller = self.controller, let peer = self.data?.chatPeer else {
++            return
++        }
++        let context = self.context
++        let peerId = peer.id
++        var configuration = PHPickerConfiguration()
++        configuration.filter = .videos
++        configuration.selectionLimit = 1
++        let picker = PHPickerViewController(configuration: configuration)
++        let delegate = AyuVideoPickerDelegate(completion: { [weak controller] url in
++            guard let url else {
++                return
++            }
++            let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++            controller?.present(UndoOverlayController(presentationData: presentationData, content: .info(title: nil, text: "Готовлю кружок…", timeout: nil, customUndoText: nil), elevatedLayout: false, action: { _ in return false }), in: .current)
++            let _ = (ayuSendVideoAsRound(account: context.account, sourceURL: url, toPeerId: peerId)
++            |> deliverOnMainQueue).startStandalone(next: { [weak controller] sent in
++                try? FileManager.default.removeItem(at: url)
++                controller?.present(UndoOverlayController(presentationData: presentationData, content: .info(title: nil, text: sent ? "Кружок отправлен" : "Не удалось сделать кружок из этого видео", timeout: nil, customUndoText: nil), elevatedLayout: false, action: { _ in return false }), in: .current)
++            })
++        })
++        picker.delegate = delegate
++        controller.present(picker, animated: true, completion: nil)
++    }
++}
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuSettingsController.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuSettingsController.swift
 new file mode 100644
-index 00000000..6841ad2a
+index 00000000..eee0ff76
 --- /dev/null
 +++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuSettingsController.swift
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,280 @@
 +import Foundation
 +import UIKit
 +import Display
@@ -1102,11 +1864,13 @@ index 00000000..6841ad2a
 +    let toggle: (String, Bool) -> Void
 +    let addException: () -> Void
 +    let removeException: (EnginePeer.Id, String) -> Void
++    let openTextStyle: () -> Void
 +
-+    init(toggle: @escaping (String, Bool) -> Void, addException: @escaping () -> Void, removeException: @escaping (EnginePeer.Id, String) -> Void) {
++    init(toggle: @escaping (String, Bool) -> Void, addException: @escaping () -> Void, removeException: @escaping (EnginePeer.Id, String) -> Void, openTextStyle: @escaping () -> Void) {
 +        self.toggle = toggle
 +        self.addException = addException
 +        self.removeException = removeException
++        self.openTextStyle = openTextStyle
 +    }
 +}
 +
@@ -1116,17 +1880,18 @@ index 00000000..6841ad2a
 +    case info(id: Int32, section: Int32, text: String)
 +    case addException(id: Int32, section: Int32, title: String)
 +    case exception(id: Int32, section: Int32, peerId: EnginePeer.Id, title: String)
++    case textStyle(id: Int32, section: Int32, title: String, label: String)
 +
 +    var section: ItemListSectionId {
 +        switch self {
-+        case let .header(_, section, _), let .toggle(_, section, _, _, _, _), let .info(_, section, _), let .addException(_, section, _), let .exception(_, section, _, _):
++        case let .header(_, section, _), let .toggle(_, section, _, _, _, _), let .info(_, section, _), let .addException(_, section, _), let .exception(_, section, _, _), let .textStyle(_, section, _, _):
 +            return section
 +        }
 +    }
 +
 +    var stableId: Int32 {
 +        switch self {
-+        case let .header(id, _, _), let .toggle(id, _, _, _, _, _), let .info(id, _, _), let .addException(id, _, _), let .exception(id, _, _, _):
++        case let .header(id, _, _), let .toggle(id, _, _, _, _, _), let .info(id, _, _), let .addException(id, _, _), let .exception(id, _, _, _), let .textStyle(id, _, _, _):
 +            return id
 +        }
 +    }
@@ -1158,6 +1923,11 @@ index 00000000..6841ad2a
 +                return true
 +            }
 +            return false
++        case let .textStyle(id, section, title, label):
++            if case .textStyle(id, section, title, label) = rhs {
++                return true
++            }
++            return false
 +        }
 +    }
 +
@@ -1184,6 +1954,10 @@ index 00000000..6841ad2a
 +            return ItemListActionItem(presentationData: presentationData, systemStyle: .glass, title: title, kind: .neutral, alignment: .natural, sectionId: self.section, style: .blocks, action: {
 +                arguments.removeException(peerId, title)
 +            })
++        case let .textStyle(_, _, title, label):
++            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: title, label: label, sectionId: self.section, style: .blocks, action: {
++                arguments.openTextStyle()
++            })
 +        }
 +    }
 +}
@@ -1198,6 +1972,7 @@ index 00000000..6841ad2a
 +    entries.append(.toggle(id: 3, section: 0, key: "ghostStories", title: "Смотреть истории незаметно", value: AyuSettings.ghostStories, enabled: ghost))
 +    entries.append(.toggle(id: 4, section: 0, key: "ghostTyping", title: "Не отправлять «печатает»", value: AyuSettings.ghostTyping, enabled: ghost))
 +    entries.append(.toggle(id: 5, section: 0, key: "ghostOnline", title: "Не показывать «в сети»", value: AyuSettings.ghostOnline, enabled: ghost))
++    entries.append(.toggle(id: 7, section: 0, key: "strangerNoRead", title: "Не читать незнакомцев до ответа", value: AyuSettings.strangerNoRead, enabled: true))
 +    entries.append(.info(id: 6, section: 0, text: "Режим быстро включается и выключается значком призрака в списке чатов. Когда вы отправляете сообщение, Telegram сам помечает чат прочитанным и на секунду показывает вас в сети."))
 +
 +    entries.append(.header(id: 10, section: 1, text: "ИСКЛЮЧЕНИЯ"))
@@ -1207,7 +1982,7 @@ index 00000000..6841ad2a
 +        entries.append(.exception(id: 100 + index, section: 1, peerId: peerId, title: title))
 +        index += 1
 +    }
-+    entries.append(.info(id: 999, section: 1, text: "В этих чатах «прочитано», «печатает» и просмотр историй отправляются как обычно. Нажмите на чат, чтобы убрать его из списка. Статус «в сети» у Telegram общий для всех, исключения на него не действуют."))
++    entries.append(.info(id: 999, section: 1, text: "В этих чатах «прочитано», «печатает» и просмотр историй отправляются как обычно. Нажмите на чат, чтобы убрать его из списка. Статус «в сети» у Telegram общий для всех, исключения на него не действуют. «Не читать незнакомцев» работает и без режима призрака: в личке с теми, кого нет в контактах, «прочитано» не уходит, пока вы сами не ответите."))
 +
 +    entries.append(.header(id: 1000, section: 2, text: "СОХРАНЕНИЕ"))
 +    entries.append(.toggle(id: 1001, section: 2, key: "saveDeleted", title: "Сохранять удалённые сообщения", value: AyuSettings.saveDeleted, enabled: true))
@@ -1220,6 +1995,15 @@ index 00000000..6841ad2a
 +    entries.append(.toggle(id: 2001, section: 3, key: "showSeconds", title: "Секунды во времени сообщений", value: AyuSettings.showSeconds, enabled: true))
 +    entries.append(.toggle(id: 2002, section: 3, key: "showPeerId", title: "ID и дата регистрации в профиле", value: AyuSettings.showPeerId, enabled: true))
 +    entries.append(.toggle(id: 2003, section: 3, key: "confirmCalls", title: "Подтверждать звонки", value: AyuSettings.confirmCalls, enabled: true))
++    entries.append(.toggle(id: 2004, section: 3, key: "hideStories", title: "Скрыть ряд историй", value: AyuSettings.hideStories, enabled: true))
++    entries.append(.toggle(id: 2005, section: 3, key: "mutualBadge", title: "Значок 🤝 у взаимных контактов", value: AyuSettings.mutualBadge, enabled: true))
++    entries.append(.toggle(id: 2006, section: 3, key: "avatarOpensProfile", title: "Аватарка открывает профиль", value: AyuSettings.avatarOpensProfile, enabled: true))
++    entries.append(.toggle(id: 2007, section: 3, key: "roundBackCamera", title: "Кружки задней камерой", value: AyuSettings.roundBackCamera, enabled: true))
++
++    entries.append(.header(id: 3000, section: 4, text: "СООБЩЕНИЯ"))
++    entries.append(.textStyle(id: 3001, section: 4, title: "Автостиль текста", label: AyuSettings.textStyle.title))
++    entries.append(.toggle(id: 3002, section: 4, key: "stripMetadata", title: "Убирать метаданные из фото", value: AyuSettings.stripMetadata, enabled: true))
++    entries.append(.info(id: 3003, section: 4, text: "Автостиль оформляет каждое ваше сообщение (кроме команд ботам). Метаданные — это модель камеры, время и место съёмки; они убираются из фото, отправленных файлом. Замок на чат ставится в списке чатов долгим нажатием; кружок из галереи и переход к первому сообщению — в меню «Ещё» профиля."))
 +
 +    return entries
 +}
@@ -1250,6 +2034,18 @@ index 00000000..6841ad2a
 +        AyuSettings.showPeerId = value
 +    case "confirmCalls":
 +        AyuSettings.confirmCalls = value
++    case "strangerNoRead":
++        AyuSettings.strangerNoRead = value
++    case "hideStories":
++        AyuSettings.hideStories = value
++    case "mutualBadge":
++        AyuSettings.mutualBadge = value
++    case "avatarOpensProfile":
++        AyuSettings.avatarOpensProfile = value
++    case "roundBackCamera":
++        AyuSettings.roundBackCamera = value
++    case "stripMetadata":
++        AyuSettings.stripMetadata = value
 +    default:
 +        break
 +    }
@@ -1281,6 +2077,17 @@ index 00000000..6841ad2a
 +                })
 +            ]
 +        ))
++    }, openTextStyle: {
++        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++        var actions: [TextAlertAction] = []
++        for style in AyuTextStyle.allCases {
++            let title = style == AyuSettings.textStyle ? "✓ " + style.title : style.title
++            actions.append(TextAlertAction(type: .genericAction, title: title, action: {
++                AyuSettings.textStyle = style
++            }))
++        }
++        actions.append(TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_Cancel, action: {}))
++        presentControllerImpl?(textAlertController(context: context, title: "Автостиль текста", text: "Каким стилем оформлять ваши сообщения?", actions: actions, actionLayout: .vertical))
 +    })
 +
 +    let exceptions: Signal<[(EnginePeer.Id, String)], NoError> = AyuSettings.changes
@@ -1353,6 +2160,36 @@ index 939eafa5..e7f07505 100644
      case businessSetup
      case profile
      case premiumManagement
+diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift
+index d0857f9b..6ef0003b 100644
+--- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift
++++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift
+@@ -1279,6 +1279,25 @@ extension PeerInfoScreenNode {
+                     }
+                 }
+                 
++                // Личная сборка: к первому сообщению и кружок из галереи.
++                if !items.isEmpty {
++                    items.append(.separator)
++                }
++                items.append(.action(ContextMenuActionItem(text: "К первому сообщению", icon: { theme in
++                    generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Calendar"), color: theme.contextMenu.primaryColor)
++                }, action: { [weak self] _, f in
++                    f(.dismissWithoutContent)
++                    self?.ayuOpenFirstMessage()
++                })))
++                if strongSelf.peerId.namespace != Namespaces.Peer.SecretChat {
++                    items.append(.action(ContextMenuActionItem(text: "Кружок из галереи", icon: { theme in
++                        generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Camera"), color: theme.contextMenu.primaryColor)
++                    }, action: { [weak self] _, f in
++                        f(.dismissWithoutContent)
++                        self?.ayuSendRoundFromGallery()
++                    })))
++                }
++                
+                 return .single(items)
+             }
+             
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
 index fc2a50f5..46c9f2c4 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenSettingsActions.swift
@@ -1380,6 +2217,19 @@ index db6637da..3a07fcfc 100644
      items[.advanced]!.append(PeerInfoScreenDisclosureItem(id: 2, text: presentationData.strings.Settings_ChatSettings, icon: PresentationResourcesSettings.dataAndStorage, action: {
          interaction.openSettings(.dataAndStorage)
      }))
+diff --git a/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/VideoMessageCameraScreen.swift b/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/VideoMessageCameraScreen.swift
+index e18edc04..6c9d12b9 100644
+--- a/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/VideoMessageCameraScreen.swift
++++ b/submodules/TelegramUI/Components/VideoMessageCameraScreen/Sources/VideoMessageCameraScreen.swift
+@@ -1115,7 +1115,7 @@ public class VideoMessageCameraScreen: ViewController {
+             self.previewContainerView.addSubview(self.previewContainerContentView)
+                         
+             let isDualCameraEnabled = cameraImpl.isDualCameraSupported(forRoundVideo: true)
+-            let isFrontPosition = "".isEmpty
++            let isFrontPosition = !AyuSettings.roundBackCamera
+             
+             self.mainPreviewView = cameraImpl.makeCameraSimplePreviewView(frame: .zero, main: true, roundVideo: true)
+             self.additionalPreviewView = cameraImpl.makeCameraSimplePreviewView(frame: .zero, main: false, roundVideo: true)
 diff --git a/submodules/TelegramUI/Sources/AccountContext.swift b/submodules/TelegramUI/Sources/AccountContext.swift
 index fcb2d3ab..3ee90d03 100644
 --- a/submodules/TelegramUI/Sources/AccountContext.swift
@@ -1425,10 +2275,18 @@ index 6444271d..13ae6379 100644
          let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
          self.buildConfig = buildConfig
 diff --git a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
-index 43adb0dd..77f290d1 100644
+index 43adb0dd..c1de4c87 100644
 --- a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
 +++ b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
-@@ -2156,6 +2156,66 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+@@ -41,6 +41,7 @@ import AdsInfoScreen
+ import AdsReportScreen
+ import WalletContext
+ import WalletSendScreen
++import PromptUI
+  
+ private struct MessageContextMenuData {
+     let starStatus: Bool?
+@@ -2156,6 +2157,110 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
              }
          }
  
@@ -1491,7 +2349,69 @@ index 43adb0dd..77f290d1 100644
 +                controllerInteraction.navigationController()?.pushViewController(controller)
 +            })))
 +        }
++        let ayuProtected = chatPresentationInterfaceState.copyProtectionEnabled || message.isCopyProtected()
++        let ayuIsOwnRound = message.author?.id == context.account.peerId && message.media.contains(where: { ($0 as? TelegramMediaFile)?.isInstantVideo == true })
++        if ayuIsOwnRound && !ayuProtected && message.id.namespace == Namespaces.Message.Cloud {
++            actions.append(.action(ContextMenuActionItem(text: "Отправить как новый кружок", icon: { theme in
++                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Forward"), color: theme.actionSheet.primaryTextColor)
++            }, action: { _, f in
++                f(.dismissWithoutContent)
++
++                let controller = context.sharedContext.makePeerSelectionController(PeerSelectionControllerParams(context: context, filter: [.onlyWriteable, .excludeDisabled]))
++                controller.peerSelected = { [weak controller] peer, _ in
++                    controller?.dismiss()
++                    controllerInteraction.displayUndo(.info(title: nil, text: "Собеседник видит «записывает видео». Кружок уйдёт через пару секунд", timeout: nil, customUndoText: nil))
++                    let _ = (ayuResendRoundVideo(account: context.account, message: message, toPeerId: peer.id)
++                    |> deliverOnMainQueue).startStandalone(next: { sent in
++                        controllerInteraction.displayUndo(.info(title: nil, text: sent ? "Кружок отправлен" : "Не удалось отправить кружок", timeout: nil, customUndoText: nil))
++                    })
++                }
++                controllerInteraction.navigationController()?.pushViewController(controller)
++            })))
++        }
++        let ayuCanSendAsNew = !ayuProtected && message.id.namespace == Namespaces.Message.Cloud && !message.ayuWasViewOnce && message.media.allSatisfy({ $0 is TelegramMediaImage || $0 is TelegramMediaFile || $0 is TelegramMediaWebpage }) && (!message.text.isEmpty || !message.media.isEmpty)
++        if ayuCanSendAsNew && message.forwardInfo != nil {
++            actions.append(.action(ContextMenuActionItem(text: "Изменить и отправить", icon: { theme in
++                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Edit"), color: theme.actionSheet.primaryTextColor)
++            }, action: { _, f in
++                f(.dismissWithoutContent)
++
++                let prompt = promptController(context: context, text: "Изменить и отправить", value: message.text, placeholder: "Текст сообщения", characterLimit: 4096, apply: { value in
++                    guard let value else {
++                        return
++                    }
++                    let controller = context.sharedContext.makePeerSelectionController(PeerSelectionControllerParams(context: context, filter: [.onlyWriteable, .excludeDisabled]))
++                    controller.peerSelected = { [weak controller] peer, _ in
++                        controller?.dismiss()
++                        let _ = (ayuSendAsNew(account: context.account, message: message, text: value, toPeerId: peer.id)
++                        |> deliverOnMainQueue).startStandalone(next: { sent in
++                            controllerInteraction.displayUndo(.info(title: nil, text: sent ? "Отправлено как новое сообщение" : "Нечего отправлять", timeout: nil, customUndoText: nil))
++                        })
++                    }
++                    controllerInteraction.navigationController()?.pushViewController(controller)
++                })
++                controllerInteraction.presentController(prompt, nil)
++            })))
++        }
 +
          if hasEphemeralMessages {
              if !actions.isEmpty {
                  actions.append(.separator)
+diff --git a/submodules/TelegramUI/Sources/NavigateToChatController.swift b/submodules/TelegramUI/Sources/NavigateToChatController.swift
+index 3d98946a..1c3eb8ec 100644
+--- a/submodules/TelegramUI/Sources/NavigateToChatController.swift
++++ b/submodules/TelegramUI/Sources/NavigateToChatController.swift
+@@ -22,6 +22,13 @@ import ChatMessageNotificationItem
+ import FaceScanScreen
+ 
+ public func navigateToChatControllerImpl(_ params: NavigateToChatControllerParams) {
++    // Личная сборка: закрытый чат открывается только после Face ID / код-пароля.
++    if case let .peer(peer) = params.chatLocation, AyuChatLock.needsUnlock(peer.id) {
++        AyuChatLock.unlockIfNeeded(peer.id, completion: {
++            navigateToChatControllerImpl(params)
++        })
++        return
++    }
+     if case let .peer(peer) = params.chatLocation {
+         let _ = params.context.engine.peers.ensurePeerIsLocallyAvailable(peer: peer).startStandalone()
+     }
