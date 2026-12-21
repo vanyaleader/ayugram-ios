@@ -383,6 +383,283 @@ index 00000000..805f4b80
 +        })
 +    }
 +}
+diff --git a/submodules/TelegramCore/Sources/Ayu/AyuChatTools.swift b/submodules/TelegramCore/Sources/Ayu/AyuChatTools.swift
+new file mode 100644
+index 00000000..a5206cca
+--- /dev/null
++++ b/submodules/TelegramCore/Sources/Ayu/AyuChatTools.swift
+@@ -0,0 +1,271 @@
++import Foundation
++import Postbox
++import SwiftSignalKit
++
++/// Статистика переписки по истории, которая уже загружена на телефон.
++public struct AyuChatStats {
++    public var total: Int = 0
++    public var mine: Int = 0
++    public var theirs: Int = 0
++    public var myWords: Int = 0
++    public var theirWords: Int = 0
++    public var myVoice: Int = 0
++    public var theirVoice: Int = 0
++    public var myRounds: Int = 0
++    public var theirRounds: Int = 0
++    public var myMedia: Int = 0
++    public var theirMedia: Int = 0
++    public var firstDate: Int32?
++    public var lastDate: Int32?
++    public var myAverageReply: Double?
++    public var theirAverageReply: Double?
++    public var busiestHour: Int?
++    public var busiestWeekday: Int?
++    public var activeDays: Int = 0
++
++    public var text: String {
++        if self.total == 0 {
++            return "На телефоне пока нет сообщений этого чата. Пролистайте переписку вверх, чтобы она загрузилась, и откройте статистику снова."
++        }
++        let dateFormatter = DateFormatter()
++        dateFormatter.locale = Locale(identifier: "ru_RU")
++        dateFormatter.dateFormat = "d MMMM yyyy"
++        func percent(_ value: Int) -> String {
++            return "\(Int((Double(value) / Double(max(1, self.total)) * 100.0).rounded()))%"
++        }
++        func duration(_ seconds: Double?) -> String {
++            guard let seconds else {
++                return "—"
++            }
++            if seconds < 60.0 {
++                return "\(Int(seconds)) с"
++            } else if seconds < 3600.0 {
++                return "\(Int(seconds / 60.0)) мин"
++            } else {
++                let hours = Int(seconds / 3600.0)
++                let minutes = Int(seconds.truncatingRemainder(dividingBy: 3600.0) / 60.0)
++                return "\(hours) ч \(minutes) мин"
++            }
++        }
++        let weekdays = ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"]
++
++        var lines: [String] = []
++        lines.append("Сообщений: \(self.total)")
++        lines.append("Вы: \(self.mine) (\(percent(self.mine))) · Собеседник: \(self.theirs) (\(percent(self.theirs)))")
++        lines.append("Слов: вы \(self.myWords) · собеседник \(self.theirWords)")
++        lines.append("Голосовых: вы \(self.myVoice) · собеседник \(self.theirVoice)")
++        lines.append("Кружков: вы \(self.myRounds) · собеседник \(self.theirRounds)")
++        lines.append("Фото и видео: вы \(self.myMedia) · собеседник \(self.theirMedia)")
++        lines.append("")
++        lines.append("Среднее время ответа:")
++        lines.append("вы — \(duration(self.myAverageReply)), собеседник — \(duration(self.theirAverageReply))")
++        if let busiestHour = self.busiestHour {
++            lines.append("Самый активный час: \(busiestHour):00–\(busiestHour + 1):00")
++        }
++        if let busiestWeekday = self.busiestWeekday, busiestWeekday >= 0 && busiestWeekday < weekdays.count {
++            lines.append("Самый активный день: \(weekdays[busiestWeekday])")
++        }
++        lines.append("Дней с перепиской: \(self.activeDays)")
++        if let firstDate = self.firstDate, let lastDate = self.lastDate {
++            lines.append("")
++            lines.append("С \(dateFormatter.string(from: Date(timeIntervalSince1970: Double(firstDate)))) по \(dateFormatter.string(from: Date(timeIntervalSince1970: Double(lastDate))))")
++        }
++        lines.append("")
++        lines.append("Считается по истории, загруженной на телефон.")
++        return lines.joined(separator: "\n")
++    }
++}
++
++private let ayuScanLimit = 200000
++
++private func ayuMessagesAscending(transaction: Transaction, peerId: PeerId) -> [Message] {
++    var messages: [Message] = []
++    transaction.scanTopMessages(peerId: peerId, namespace: Namespaces.Message.Cloud, limit: ayuScanLimit, { message in
++        messages.append(message)
++        return true
++    })
++    messages.sort(by: { lhs, rhs in
++        if lhs.timestamp != rhs.timestamp {
++            return lhs.timestamp < rhs.timestamp
++        }
++        return lhs.id.id < rhs.id.id
++    })
++    return messages
++}
++
++private func ayuWordCount(_ text: String) -> Int {
++    return text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
++}
++
++public func ayuChatStatistics(account: Account, peerId: PeerId) -> Signal<AyuChatStats, NoError> {
++    return account.postbox.transaction { transaction -> AyuChatStats in
++        let messages = ayuMessagesAscending(transaction: transaction, peerId: peerId)
++        var stats = AyuChatStats()
++        var hours = [Int](repeating: 0, count: 24)
++        var weekdays = [Int](repeating: 0, count: 7)
++        var days = Set<String>()
++        var myReplyTotal: Double = 0.0
++        var myReplyCount = 0
++        var theirReplyTotal: Double = 0.0
++        var theirReplyCount = 0
++        var previousIsMine: Bool?
++        var previousTimestamp: Int32 = 0
++
++        let calendar = Calendar.current
++        let dayFormatter = DateFormatter()
++        dayFormatter.dateFormat = "yyyy-MM-dd"
++
++        for message in messages {
++            if message.media.contains(where: { $0 is TelegramMediaAction }) {
++                continue
++            }
++            let isMine = !message.flags.contains(.Incoming)
++            stats.total += 1
++            if stats.firstDate == nil {
++                stats.firstDate = message.timestamp
++            }
++            stats.lastDate = message.timestamp
++
++            let words = ayuWordCount(message.text)
++            var isVoice = false
++            var isRound = false
++            var isVisual = false
++            for media in message.media {
++                if let file = media as? TelegramMediaFile {
++                    if file.isVoice {
++                        isVoice = true
++                    } else if file.isInstantVideo {
++                        isRound = true
++                    } else if file.isVideo {
++                        isVisual = true
++                    }
++                } else if media is TelegramMediaImage {
++                    isVisual = true
++                }
++            }
++            if isMine {
++                stats.mine += 1
++                stats.myWords += words
++                stats.myVoice += isVoice ? 1 : 0
++                stats.myRounds += isRound ? 1 : 0
++                stats.myMedia += isVisual ? 1 : 0
++            } else {
++                stats.theirs += 1
++                stats.theirWords += words
++                stats.theirVoice += isVoice ? 1 : 0
++                stats.theirRounds += isRound ? 1 : 0
++                stats.theirMedia += isVisual ? 1 : 0
++            }
++
++            // Время ответа: смена автора не позже чем через 12 часов.
++            if let previousIsMine, previousIsMine != isMine {
++                let delta = Double(message.timestamp - previousTimestamp)
++                if delta >= 0.0 && delta <= 12.0 * 3600.0 {
++                    if isMine {
++                        myReplyTotal += delta
++                        myReplyCount += 1
++                    } else {
++                        theirReplyTotal += delta
++                        theirReplyCount += 1
++                    }
++                }
++            }
++            previousIsMine = isMine
++            previousTimestamp = message.timestamp
++
++            let date = Date(timeIntervalSince1970: Double(message.timestamp))
++            hours[calendar.component(.hour, from: date)] += 1
++            weekdays[calendar.component(.weekday, from: date) - 1] += 1
++            days.insert(dayFormatter.string(from: date))
++        }
++
++        stats.myAverageReply = myReplyCount > 0 ? myReplyTotal / Double(myReplyCount) : nil
++        stats.theirAverageReply = theirReplyCount > 0 ? theirReplyTotal / Double(theirReplyCount) : nil
++        if stats.total > 0 {
++            stats.busiestHour = hours.indices.max(by: { hours[$0] < hours[$1] })
++            stats.busiestWeekday = weekdays.indices.max(by: { weekdays[$0] < weekdays[$1] })
++        }
++        stats.activeDays = days.count
++        return stats
++    }
++}
++
++private func ayuPeerName(_ peer: Peer?) -> String {
++    if let user = peer as? TelegramUser {
++        let name = [user.firstName, user.lastName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
++        if !name.isEmpty {
++            return name
++        }
++        if let username = user.addressName {
++            return "@" + username
++        }
++        return "Пользователь"
++    } else if let channel = peer as? TelegramChannel {
++        return channel.title
++    } else if let group = peer as? TelegramGroup {
++        return group.title
++    }
++    return "Неизвестный"
++}
++
++/// Экспорт переписки в текстовый файл. Возвращает путь к файлу или nil, если сообщений нет.
++public func ayuExportChat(account: Account, peerId: PeerId) -> Signal<String?, NoError> {
++    return account.postbox.transaction { transaction -> String? in
++        let messages = ayuMessagesAscending(transaction: transaction, peerId: peerId)
++        if messages.isEmpty {
++            return nil
++        }
++        let chatTitle = ayuPeerName(transaction.getPeer(peerId))
++        let formatter = DateFormatter()
++        formatter.dateFormat = "dd.MM.yyyy HH:mm:ss"
++
++        var output = "Переписка: \(chatTitle)\nСообщений: \(messages.count)\n\n"
++        for message in messages {
++            var parts: [String] = []
++            for media in message.media {
++                if let file = media as? TelegramMediaFile {
++                    if file.isVoice {
++                        parts.append("[голосовое]")
++                    } else if file.isInstantVideo {
++                        parts.append("[кружок]")
++                    } else if file.isSticker {
++                        parts.append("[стикер]")
++                    } else if file.isVideo {
++                        parts.append("[видео]")
++                    } else {
++                        let fileName = file.fileName ?? ""
++                        parts.append(fileName.isEmpty ? "[файл]" : "[файл " + fileName + "]")
++                    }
++                } else if media is TelegramMediaImage {
++                    parts.append("[фото]")
++                } else if media is TelegramMediaAction {
++                    parts.append("[служебное сообщение]")
++                }
++            }
++            if !message.text.isEmpty {
++                parts.append(message.text)
++            }
++            if message.ayuIsDeleted {
++                parts.append("(удалено)")
++            }
++            if parts.isEmpty {
++                continue
++            }
++            let author = message.flags.contains(.Incoming) ? ayuPeerName(message.author) : "Вы"
++            let time = formatter.string(from: Date(timeIntervalSince1970: Double(message.timestamp)))
++            output += "[\(time)] \(author): \(parts.joined(separator: " "))\n"
++        }
++
++        let safeTitle = String(chatTitle.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == " " }).trimmingCharacters(in: .whitespaces)
++        let fileName = "Чат " + (safeTitle.isEmpty ? "Telegram" : safeTitle) + ".txt"
++        let directory = NSTemporaryDirectory() + "ayu-export-\(Int64.random(in: 0 ... Int64.max))"
++        try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
++        let path = directory + "/" + fileName
++        do {
++            try output.write(toFile: path, atomically: true, encoding: .utf8)
++        } catch {
++            return nil
++        }
++        return path
++    }
++}
 diff --git a/submodules/TelegramCore/Sources/Ayu/AyuMediaCopy.swift b/submodules/TelegramCore/Sources/Ayu/AyuMediaCopy.swift
 new file mode 100644
 index 00000000..dbf63184
@@ -689,10 +966,10 @@ index 00000000..a339b66d
 +}
 diff --git a/submodules/TelegramCore/Sources/Ayu/AyuRoundResend.swift b/submodules/TelegramCore/Sources/Ayu/AyuRoundResend.swift
 new file mode 100644
-index 00000000..de72780f
+index 00000000..d8de94af
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/Ayu/AyuRoundResend.swift
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,100 @@
 +import Foundation
 +import Postbox
 +import SwiftSignalKit
@@ -703,21 +980,31 @@ index 00000000..de72780f
 +/// длится кружок, потом кружок уходит как обычное новое сообщение, без пометки «Переслано от».
 +/// Файл не загружается заново: сервер получает ссылку на уже загруженное видео.
 +public func ayuResendRoundVideo(account: Account, message: Message, toPeerId: PeerId) -> Signal<Bool, NoError> {
-+    var roundFile: TelegramMediaFile?
++    return ayuResendOwnMedia(account: account, message: message, toPeerId: toPeerId, viewOnce: false)
++}
++
++/// Свой кружок или голосовое уходит новым сообщением: сначала собеседник видит
++/// «записывает видео» / «записывает голосовое», потом приходит сообщение без «Переслано от».
++/// viewOnce: true — сообщение уходит исчезающим (откроется один раз, как в официальном Telegram).
++public func ayuResendOwnMedia(account: Account, message: Message, toPeerId: PeerId, viewOnce: Bool) -> Signal<Bool, NoError> {
++    var foundFile: TelegramMediaFile?
 +    for media in message.media {
-+        if let file = media as? TelegramMediaFile, file.isInstantVideo {
-+            roundFile = file
++        if let file = media as? TelegramMediaFile, file.isInstantVideo || file.isVoice {
++            foundFile = file
 +            break
 +        }
 +    }
-+    guard let file = roundFile else {
++    guard let file = foundFile else {
 +        return .single(false)
 +    }
++    let activity: PeerInputActivity = file.isInstantVideo ? .recordingInstantVideo : .recordingVoice
 +
 +    var duration: Double = 5.0
 +    for attribute in file.attributes {
 +        if case let .Video(value, _, _, _, _, _) = attribute, value > 0.0 {
 +            duration = value
++        } else if case let .Audio(_, value, _, _, _) = attribute, value > 0 {
++            duration = Double(value)
 +        }
 +    }
 +    // Не держим «записывает» дольше минуты: столько длится самый длинный кружок.
@@ -725,15 +1012,15 @@ index 00000000..de72780f
 +
 +    let space = PeerActivitySpace(peerId: toPeerId, category: .global)
 +    let messageReference = MessageReference(message)
-+    let enqueued = EnqueueMessage.message(text: "", attributes: [], inlineStickers: [:], mediaReference: .message(message: messageReference, media: file), threadId: nil, replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])
++    let enqueued = EnqueueMessage.message(text: "", attributes: viewOnce ? [AutoremoveTimeoutMessageAttribute(timeout: viewOnceTimeout, countdownBeginTime: nil)] : [], inlineStickers: [:], mediaReference: .message(message: messageReference, media: file), threadId: nil, replyToMessageId: nil, replyToStoryId: nil, localGroupingKey: nil, correlationId: nil, bubbleUpEmojiOrStickersets: [])
 +
 +    return Signal<Bool, NoError> { subscriber in
 +        AyuSettings.setActivityForced(toPeerId, true)
-+        account.updateLocalInputActivity(peerId: space, activity: .recordingInstantVideo, isPresent: true)
++        account.updateLocalInputActivity(peerId: space, activity: activity, isPresent: true)
 +
 +        let sendDisposable = MetaDisposable()
 +        let timer = SwiftSignalKit.Timer(timeout: recordingTime, repeat: false, completion: {
-+            account.updateLocalInputActivity(peerId: space, activity: .recordingInstantVideo, isPresent: false)
++            account.updateLocalInputActivity(peerId: space, activity: activity, isPresent: false)
 +            sendDisposable.set((enqueueMessages(account: account, peerId: toPeerId, messages: [enqueued])
 +            |> deliverOnMainQueue).start(next: { _ in
 +                AyuSettings.setActivityForced(toPeerId, false)
@@ -785,10 +1072,10 @@ index 00000000..de72780f
 +}
 diff --git a/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift b/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift
 new file mode 100644
-index 00000000..6dd86146
+index 00000000..68d3e007
 --- /dev/null
 +++ b/submodules/TelegramCore/Sources/Ayu/AyuSettings.swift
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,584 @@
 +import Foundation
 +import Postbox
 +import SwiftSignalKit
@@ -1012,6 +1299,26 @@ index 00000000..6dd86146
 +    public static var roundBackCamera: Bool {
 +        get { return flag("ayu.roundBackCamera", default: false) }
 +        set { setFlag("ayu.roundBackCamera", newValue) }
++    }
++
++    // MARK: Шаблоны ответов
++
++    public static var replyTemplates: [String] {
++        get { return UserDefaults.standard.stringArray(forKey: "ayu.replyTemplates") ?? [] }
++        set {
++            UserDefaults.standard.set(newValue, forKey: "ayu.replyTemplates")
++            AyuSettings.notifyChanged()
++        }
++    }
++
++    public static func addReplyTemplate(_ text: String) {
++        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
++        if trimmed.isEmpty {
++            return
++        }
++        var list = AyuSettings.replyTemplates.filter { $0 != trimmed }
++        list.insert(trimmed, at: 0)
++        AyuSettings.replyTemplates = Array(list.prefix(30))
 +    }
 +
 +    // MARK: Замок на чаты
@@ -1365,6 +1672,42 @@ index 3c5082c5..893ce612 100644
      let scheduledBatch = messages.allSatisfy { message in
          message.attributes.contains { attribute in
              guard let schedule = attribute as? OutgoingScheduleInfoMessageAttribute else { return false }
+diff --git a/submodules/TelegramCore/Sources/PendingMessages/PendingMessageUploadedContent.swift b/submodules/TelegramCore/Sources/PendingMessages/PendingMessageUploadedContent.swift
+index c7536bed..7cc656ec 100644
+--- a/submodules/TelegramCore/Sources/PendingMessages/PendingMessageUploadedContent.swift
++++ b/submodules/TelegramCore/Sources/PendingMessages/PendingMessageUploadedContent.swift
+@@ -317,8 +317,14 @@ func mediaContentToUpload(accountPeerId: PeerId, network: Network, postbox: Post
+                                 if videoTimestamp != nil {
+                                     flags |= 1 << 4
+                                 }
++                                // Личная сборка: исчезающее голосовое/кружок без повторной загрузки файла.
++                                var ayuTtlSeconds: Int32?
++                                if let autoremoveMessageAttribute, autoremoveMessageAttribute.timeout == viewOnceTimeout {
++                                    flags |= 1 << 0
++                                    ayuTtlSeconds = viewOnceTimeout
++                                }
+                                 
+-                                return .single(.content(PendingMessageUploadedContentAndReuploadInfo(content: .media(Api.InputMedia.inputMediaDocument(.init(flags: flags, id: Api.InputDocument.inputDocument(.init(id: resource.fileId, accessHash: resource.accessHash, fileReference: Buffer(data: reference))), videoCover: nil, videoTimestamp: videoTimestamp, ttlSeconds: nil, query: nil)), text), reuploadInfo: nil, cacheReferenceKey: nil)))
++                                return .single(.content(PendingMessageUploadedContentAndReuploadInfo(content: .media(Api.InputMedia.inputMediaDocument(.init(flags: flags, id: Api.InputDocument.inputDocument(.init(id: resource.fileId, accessHash: resource.accessHash, fileReference: Buffer(data: reference))), videoCover: nil, videoTimestamp: videoTimestamp, ttlSeconds: ayuTtlSeconds, query: nil)), text), reuploadInfo: nil, cacheReferenceKey: nil)))
+                             } else {
+                                 return .fail(.generic)
+                             }
+@@ -338,8 +344,14 @@ func mediaContentToUpload(accountPeerId: PeerId, network: Network, postbox: Post
+                         videoTimestamp = attribute.timestamp
+                     }
+                 }
++                // Личная сборка: исчезающее голосовое/кружок без повторной загрузки файла.
++                var ayuTtlSeconds: Int32?
++                if let autoremoveMessageAttribute, autoremoveMessageAttribute.timeout == viewOnceTimeout {
++                    flags |= 1 << 0
++                    ayuTtlSeconds = viewOnceTimeout
++                }
+                 
+-                return .single(.content(PendingMessageUploadedContentAndReuploadInfo(content: .media(Api.InputMedia.inputMediaDocument(.init(flags: flags, id: Api.InputDocument.inputDocument(.init(id: resource.fileId, accessHash: resource.accessHash, fileReference: Buffer(data: resource.fileReference ?? Data()))), videoCover: nil, videoTimestamp: videoTimestamp, ttlSeconds: nil, query: emojiSearchQuery)), text), reuploadInfo: nil, cacheReferenceKey: nil)))
++                return .single(.content(PendingMessageUploadedContentAndReuploadInfo(content: .media(Api.InputMedia.inputMediaDocument(.init(flags: flags, id: Api.InputDocument.inputDocument(.init(id: resource.fileId, accessHash: resource.accessHash, fileReference: Buffer(data: resource.fileReference ?? Data()))), videoCover: nil, videoTimestamp: videoTimestamp, ttlSeconds: ayuTtlSeconds, query: emojiSearchQuery)), text), reuploadInfo: nil, cacheReferenceKey: nil)))
+             }
+         } else {
+             return uploadedMediaFileContent(network: network, postbox: postbox, auxiliaryMethods: auxiliaryMethods, transformOutgoingMessageMedia: transformOutgoingMessageMedia, messageMediaPreuploadManager: messageMediaPreuploadManager, forceReupload: forceReupload, isGrouped: isGrouped, isPaid: false, passFetchProgress: passFetchProgress, forceNoBigParts: forceNoBigParts, peerId: peerId, messageId: messageId, text: text, attributes: attributes, autoremoveMessageAttribute: autoremoveMessageAttribute, autoclearMessageAttribute: autoclearMessageAttribute, file: file)
 diff --git a/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift b/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
 index 737a85f0..d72e49bd 100644
 --- a/submodules/TelegramCore/Sources/State/Core/SyncCoreReadStateExecutors.swift
@@ -1748,12 +2091,64 @@ index bf71cb20..a74605ab 100644
 +
 +/// Невидимый символ в начале текста времени: ChatMessageDateAndStatusNode убирает его и рисует значок корзины.
 +public let ayuDeletedDateMarker = "\u{E0A0}"
+diff --git a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelNode.swift b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelNode.swift
+index 22e73b77..e3b3fcfb 100644
+--- a/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelNode.swift
++++ b/submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelNode.swift
+@@ -5995,9 +5995,47 @@ public class ChatTextInputPanelNode: ChatInputPanelNode, ASEditableTextNodeDeleg
+             let formatMenu = UIMenu(title: self.strings?.TextFormat_Format ?? "Format", image: nil, children: children)
+             actions.insert(formatMenu, at: 1)
+         }
++        if let templatesMenu = self.ayuTemplatesMenu() {
++            actions.insert(templatesMenu, at: 0)
++        }
+         return UIMenu(children: actions)
+     }
+ 
++    /// Личная сборка: «Шаблоны» в меню поля ввода — вставить заготовку или сохранить текущий текст.
++    private func ayuTemplatesMenu() -> UIMenu? {
++        guard let richTextInputNode = self.richTextInputNode else {
++            return nil
++        }
++        var children: [UIMenuElement] = []
++        for template in AyuSettings.replyTemplates {
++            let title = template.count > 40 ? String(template.prefix(40)) + "…" : template
++            children.append(UIAction(title: title, image: nil) { [weak self] _ in
++                guard let self else {
++                    return
++                }
++                let state = self.inputTextState
++                let range = NSRange(location: state.selectionRange.lowerBound, length: state.selectionRange.upperBound - state.selectionRange.lowerBound)
++                let updated = state.replacingFlatRange(range, with: template)
++                self.interfaceInteraction?.updateTextInputStateAndMode({ _, inputMode in return (updated, inputMode) })
++            })
++        }
++        let currentText = richTextInputNode.text
++        let selected = richTextInputNode.selectedRange
++        var textToSave = currentText
++        if selected.length > 0, let swiftRange = Range(selected, in: currentText) {
++            textToSave = String(currentText[swiftRange])
++        }
++        if !textToSave.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++            children.append(UIAction(title: "Сохранить как шаблон", image: UIImage(systemName: "plus")) { _ in
++                AyuSettings.addReplyTemplate(textToSave)
++            })
++        }
++        if children.isEmpty {
++            return nil
++        }
++        return UIMenu(title: "Шаблоны", image: UIImage(systemName: "text.badge.star"), children: children)
++    }
++
+     /// Transforms the editor's default edit-menu elements for the NEW (native) rich-text editor backend.
+     /// Drops the editor's built-in "Format" submenu and inserts the composer's richer one (same strings +
+     /// secret-chat gating as `chatInputTextNodeMenu`), routing each action to the editor's native engine via
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuPeerInfoExtras.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuPeerInfoExtras.swift
 new file mode 100644
-index 00000000..d9fd4e12
+index 00000000..4442e606
 --- /dev/null
 +++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuPeerInfoExtras.swift
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,137 @@
 +import Foundation
 +import UIKit
 +import PhotosUI
@@ -1763,6 +2158,7 @@ index 00000000..d9fd4e12
 +import TelegramCore
 +import AccountContext
 +import UndoUI
++import PresentationDataUtils
 +
 +/// Выбор видео из «Фото» без запроса доступа ко всей галерее.
 +final class AyuVideoPickerDelegate: NSObject, PHPickerViewControllerDelegate {
@@ -1844,13 +2240,58 @@ index 00000000..d9fd4e12
 +        picker.delegate = delegate
 +        controller.present(picker, animated: true, completion: nil)
 +    }
++
++    /// «Статистика переписки» по загруженной на телефон истории.
++    func ayuShowChatStatistics() {
++        guard let controller = self.controller, let peer = self.data?.chatPeer else {
++            return
++        }
++        let context = self.context
++        let title = peer.compactDisplayTitle
++        let _ = (ayuChatStatistics(account: context.account, peerId: peer.id)
++        |> deliverOnMainQueue).startStandalone(next: { [weak controller] stats in
++            let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++            let text = stats.text
++            controller?.present(textAlertController(context: context, title: "Статистика: " + title, text: text, actions: [
++                TextAlertAction(type: .genericAction, title: "Копировать", action: {
++                    UIPasteboard.general.string = text
++                }),
++                TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_OK, action: {})
++            ]), in: .window(.root))
++        })
++    }
++
++    /// «Экспорт чата»: текстовый файл, который можно сохранить в «Файлы» или отправить.
++    func ayuOpenChatExport() {
++        guard let controller = self.controller, let peer = self.data?.chatPeer else {
++            return
++        }
++        let context = self.context
++        let _ = (ayuExportChat(account: context.account, peerId: peer.id)
++        |> deliverOnMainQueue).startStandalone(next: { [weak controller] path in
++            guard let controller else {
++                return
++            }
++            guard let path else {
++                let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++                controller.present(UndoOverlayController(presentationData: presentationData, content: .info(title: nil, text: "На телефоне пока нет сообщений этого чата", timeout: nil, customUndoText: nil), elevatedLayout: false, action: { _ in return false }), in: .current)
++                return
++            }
++            let activity = UIActivityViewController(activityItems: [URL(fileURLWithPath: path)], applicationActivities: nil)
++            if let popover = activity.popoverPresentationController {
++                popover.sourceView = controller.view
++                popover.sourceRect = CGRect(x: controller.view.bounds.midX, y: controller.view.bounds.midY, width: 1.0, height: 1.0)
++            }
++            controller.present(activity, animated: true, completion: nil)
++        })
++    }
 +}
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuSettingsController.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuSettingsController.swift
 new file mode 100644
-index 00000000..eee0ff76
+index 00000000..c8e4c6b3
 --- /dev/null
 +++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/AyuSettingsController.swift
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,306 @@
 +import Foundation
 +import UIKit
 +import Display
@@ -1868,8 +2309,10 @@ index 00000000..eee0ff76
 +    let addException: () -> Void
 +    let removeException: (EnginePeer.Id, String) -> Void
 +    let openTextStyle: () -> Void
++    let removeTemplate: (String) -> Void
 +
-+    init(toggle: @escaping (String, Bool) -> Void, addException: @escaping () -> Void, removeException: @escaping (EnginePeer.Id, String) -> Void, openTextStyle: @escaping () -> Void) {
++    init(toggle: @escaping (String, Bool) -> Void, addException: @escaping () -> Void, removeException: @escaping (EnginePeer.Id, String) -> Void, openTextStyle: @escaping () -> Void, removeTemplate: @escaping (String) -> Void) {
++        self.removeTemplate = removeTemplate
 +        self.toggle = toggle
 +        self.addException = addException
 +        self.removeException = removeException
@@ -1884,17 +2327,18 @@ index 00000000..eee0ff76
 +    case addException(id: Int32, section: Int32, title: String)
 +    case exception(id: Int32, section: Int32, peerId: EnginePeer.Id, title: String)
 +    case textStyle(id: Int32, section: Int32, title: String, label: String)
++    case template(id: Int32, section: Int32, text: String)
 +
 +    var section: ItemListSectionId {
 +        switch self {
-+        case let .header(_, section, _), let .toggle(_, section, _, _, _, _), let .info(_, section, _), let .addException(_, section, _), let .exception(_, section, _, _), let .textStyle(_, section, _, _):
++        case let .header(_, section, _), let .toggle(_, section, _, _, _, _), let .info(_, section, _), let .addException(_, section, _), let .exception(_, section, _, _), let .textStyle(_, section, _, _), let .template(_, section, _):
 +            return section
 +        }
 +    }
 +
 +    var stableId: Int32 {
 +        switch self {
-+        case let .header(id, _, _), let .toggle(id, _, _, _, _, _), let .info(id, _, _), let .addException(id, _, _), let .exception(id, _, _, _), let .textStyle(id, _, _, _):
++        case let .header(id, _, _), let .toggle(id, _, _, _, _, _), let .info(id, _, _), let .addException(id, _, _), let .exception(id, _, _, _), let .textStyle(id, _, _, _), let .template(id, _, _):
 +            return id
 +        }
 +    }
@@ -1931,6 +2375,11 @@ index 00000000..eee0ff76
 +                return true
 +            }
 +            return false
++        case let .template(id, section, text):
++            if case .template(id, section, text) = rhs {
++                return true
++            }
++            return false
 +        }
 +    }
 +
@@ -1960,6 +2409,10 @@ index 00000000..eee0ff76
 +        case let .textStyle(_, _, title, label):
 +            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: title, label: label, sectionId: self.section, style: .blocks, action: {
 +                arguments.openTextStyle()
++            })
++        case let .template(_, _, text):
++            return ItemListDisclosureItem(presentationData: presentationData, systemStyle: .glass, title: text, label: "", sectionId: self.section, style: .blocks, disclosureStyle: .none, action: {
++                arguments.removeTemplate(text)
 +            })
 +        }
 +    }
@@ -2007,6 +2460,12 @@ index 00000000..eee0ff76
 +    entries.append(.textStyle(id: 3001, section: 4, title: "Автостиль текста", label: AyuSettings.textStyle.title))
 +    entries.append(.toggle(id: 3002, section: 4, key: "stripMetadata", title: "Убирать метаданные из фото", value: AyuSettings.stripMetadata, enabled: true))
 +    entries.append(.info(id: 3003, section: 4, text: "Автостиль оформляет каждое ваше сообщение (кроме команд ботам). Метаданные — это модель камеры, время и место съёмки; они убираются из фото, отправленных файлом. Замок на чат ставится в списке чатов долгим нажатием; кружок из галереи и переход к первому сообщению — в меню «Ещё» профиля."))
++    entries.append(.header(id: 4000, section: 5, text: "ШАБЛОНЫ ОТВЕТОВ"))
++    let templates = AyuSettings.replyTemplates
++    for i in 0 ..< templates.count {
++        entries.append(.template(id: 4001 + Int32(i), section: 5, text: templates[i]))
++    }
++    entries.append(.info(id: 4999, section: 5, text: templates.isEmpty ? "Шаблонов пока нет. Напишите текст в чате, нажмите на поле ввода и выберите «Шаблоны» → «Сохранить как шаблон»." : "Вставить шаблон: нажмите на поле ввода в чате → «Шаблоны». Нажмите на шаблон здесь, чтобы удалить его."))
 +
 +    return entries
 +}
@@ -2091,6 +2550,14 @@ index 00000000..eee0ff76
 +        }
 +        actions.append(TextAlertAction(type: .defaultAction, title: presentationData.strings.Common_Cancel, action: {}))
 +        presentControllerImpl?(textAlertController(context: context, title: "Автостиль текста", text: "Каким стилем оформлять ваши сообщения?", actions: actions, actionLayout: .vertical))
++    }, removeTemplate: { text in
++        let presentationData = context.sharedContext.currentPresentationData.with { $0 }
++        presentControllerImpl?(textAlertController(context: context, title: "Удалить шаблон?", text: text, actions: [
++            TextAlertAction(type: .genericAction, title: presentationData.strings.Common_Cancel, action: {}),
++            TextAlertAction(type: .destructiveAction, title: "Удалить", action: {
++                AyuSettings.replyTemplates = AyuSettings.replyTemplates.filter { $0 != text }
++            })
++        ]))
 +    })
 +
 +    let exceptions: Signal<[(EnginePeer.Id, String)], NoError> = AyuSettings.changes
@@ -2164,10 +2631,10 @@ index 939eafa5..e7f07505 100644
      case profile
      case premiumManagement
 diff --git a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift
-index d0857f9b..6ef0003b 100644
+index d0857f9b..c4903e52 100644
 --- a/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift
 +++ b/submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoScreenPerformButtonAction.swift
-@@ -1279,6 +1279,25 @@ extension PeerInfoScreenNode {
+@@ -1279,6 +1279,37 @@ extension PeerInfoScreenNode {
                      }
                  }
                  
@@ -2180,6 +2647,18 @@ index d0857f9b..6ef0003b 100644
 +                }, action: { [weak self] _, f in
 +                    f(.dismissWithoutContent)
 +                    self?.ayuOpenFirstMessage()
++                })))
++                items.append(.action(ContextMenuActionItem(text: "Статистика переписки", icon: { theme in
++                    generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Statistics"), color: theme.contextMenu.primaryColor)
++                }, action: { [weak self] _, f in
++                    f(.dismissWithoutContent)
++                    self?.ayuShowChatStatistics()
++                })))
++                items.append(.action(ContextMenuActionItem(text: "Экспорт чата в файл", icon: { theme in
++                    generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Share"), color: theme.contextMenu.primaryColor)
++                }, action: { [weak self] _, f in
++                    f(.dismissWithoutContent)
++                    self?.ayuOpenChatExport()
 +                })))
 +                if strongSelf.peerId.namespace != Namespaces.Peer.SecretChat {
 +                    items.append(.action(ContextMenuActionItem(text: "Кружок из галереи", icon: { theme in
@@ -2278,7 +2757,7 @@ index 6444271d..13ae6379 100644
          let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
          self.buildConfig = buildConfig
 diff --git a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
-index 43adb0dd..c1de4c87 100644
+index 43adb0dd..67683ba1 100644
 --- a/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
 +++ b/submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift
 @@ -41,6 +41,7 @@ import AdsInfoScreen
@@ -2289,7 +2768,7 @@ index 43adb0dd..c1de4c87 100644
   
  private struct MessageContextMenuData {
      let starStatus: Bool?
-@@ -2156,6 +2157,110 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
+@@ -2156,6 +2157,135 @@ func contextMenuForChatPresentationInterfaceState(chatPresentationInterfaceState
              }
          }
  
@@ -2367,6 +2846,31 @@ index 43adb0dd..c1de4c87 100644
 +                    let _ = (ayuResendRoundVideo(account: context.account, message: message, toPeerId: peer.id)
 +                    |> deliverOnMainQueue).startStandalone(next: { sent in
 +                        controllerInteraction.displayUndo(.info(title: nil, text: sent ? "Кружок отправлен" : "Не удалось отправить кружок", timeout: nil, customUndoText: nil))
++                    })
++                }
++                controllerInteraction.navigationController()?.pushViewController(controller)
++            })))
++        }
++        // Личная сборка: своё голосовое или кружок можно отправить исчезающим (откроется один раз).
++        let ayuIsOwnVoiceOrRound = message.author?.id == context.account.peerId && message.media.contains(where: { media in
++            guard let file = media as? TelegramMediaFile else {
++                return false
++            }
++            return file.isInstantVideo || file.isVoice
++        })
++        if ayuIsOwnVoiceOrRound && !ayuProtected && message.id.namespace == Namespaces.Message.Cloud {
++            actions.append(.action(ContextMenuActionItem(text: "Отправить исчезающим", icon: { theme in
++                return generateTintedImage(image: UIImage(bundleImageName: "Chat/Context Menu/Timer"), color: theme.actionSheet.primaryTextColor)
++            }, action: { _, f in
++                f(.dismissWithoutContent)
++
++                let controller = context.sharedContext.makePeerSelectionController(PeerSelectionControllerParams(context: context, filter: [.onlyWriteable, .excludeDisabled, .onlyPrivateChats, .excludeSecretChats, .excludeBots, .excludeSavedMessages]))
++                controller.peerSelected = { [weak controller] peer, _ in
++                    controller?.dismiss()
++                    controllerInteraction.displayUndo(.info(title: nil, text: "Собеседник видит, что вы записываете. Сообщение уйдёт исчезающим", timeout: nil, customUndoText: nil))
++                    let _ = (ayuResendOwnMedia(account: context.account, message: message, toPeerId: peer.id, viewOnce: true)
++                    |> deliverOnMainQueue).startStandalone(next: { sent in
++                        controllerInteraction.displayUndo(.info(title: nil, text: sent ? "Отправлено исчезающим" : "Не удалось отправить", timeout: nil, customUndoText: nil))
 +                    })
 +                }
 +                controllerInteraction.navigationController()?.pushViewController(controller)
