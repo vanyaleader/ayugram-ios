@@ -1,0 +1,270 @@
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index c7755de..60d07e5 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -262,6 +262,8 @@ set(ayugram_files
+         ayu/features/forward/ayu_forward_rich.h
+         ayu/features/forward/ayu_sync.cpp
+         ayu/features/forward/ayu_sync.h
++        ayu/features/personal/ayu_personal.cpp
++        ayu/features/personal/ayu_personal.h
+         ayu/features/translator/ayu_translator.cpp
+         ayu/features/translator/ayu_translator.h
+         ayu/features/translator/ayu_translate_provider.cpp
+diff --git a/Telegram/SourceFiles/api/api_send_progress.cpp b/Telegram/SourceFiles/api/api_send_progress.cpp
+index 968a224..2a07b3f 100644
+--- a/Telegram/SourceFiles/api/api_send_progress.cpp
++++ b/Telegram/SourceFiles/api/api_send_progress.cpp
+@@ -6,6 +6,7 @@ For license and copyright information please follow this link:
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "api/api_send_progress.h"
++#include "ayu/features/personal/ayu_personal.h"
+ 
+ #include "apiwrap.h"
+ #include "base/unixtime.h"
+@@ -119,7 +120,7 @@ void SendProgressManager::send(const Key &key, int progress) {
+ 
+ 	// AyuGram sendUploadProgress
+ 	const auto &ghost = AyuSettings::ghost(_session);
+-	if (!ghost.sendUploadProgress()) {
++	if (!ghost.sendUploadProgress() && !AyuPersonal::forceSendProgress()) {
+ 		DEBUG_LOG(("[AyuGram] Don't send upload progress"));
+ 		return;
+ 	}
+diff --git a/Telegram/SourceFiles/api/api_sending.cpp b/Telegram/SourceFiles/api/api_sending.cpp
+index c55fc11..53e334f 100644
+--- a/Telegram/SourceFiles/api/api_sending.cpp
++++ b/Telegram/SourceFiles/api/api_sending.cpp
+@@ -720,14 +720,22 @@ void SendExistingDocument(
+ 		}
+ 	}
+ 
++	// Личная сборка: своё голосовое/кружок можно отправить исчезающим.
++	const auto ayuTtl = (document->isVideoMessage()
++		|| document->isVoiceMessage())
++		? TimeId(message.action.options.ttlSeconds)
++		: TimeId(0);
+ 	const auto inputMedia = [=] {
+ 		return MTP_inputMediaDocument(
+-			MTP_flags(message.action.options.mediaSpoiler
++			MTP_flags((message.action.options.mediaSpoiler
+ 				? MTPDinputMediaDocument::Flag::f_spoiler
+-				: MTPDinputMediaDocument::Flags(0)),
++				: MTPDinputMediaDocument::Flags(0))
++				| (ayuTtl
++					? MTPDinputMediaDocument::Flag::f_ttl_seconds
++					: MTPDinputMediaDocument::Flags(0))),
+ 			document->mtpInput(),
+ 			MTPInputPhoto(), // video_cover
+-			MTPint(), // ttl_seconds
++			ayuTtl ? MTP_int(ayuTtl) : MTPint(), // ttl_seconds
+ 			MTPint(), // video_timestamp
+ 			MTPstring()); // query
+ 	};
+diff --git a/Telegram/SourceFiles/ayu/features/personal/ayu_personal.cpp b/Telegram/SourceFiles/ayu/features/personal/ayu_personal.cpp
+new file mode 100644
+index 0000000..eddfd05
+--- /dev/null
++++ b/Telegram/SourceFiles/ayu/features/personal/ayu_personal.cpp
+@@ -0,0 +1,148 @@
++// Личная сборка: функции, перенесённые с iPhone-версии.
++#include "ayu/features/personal/ayu_personal.h"
++
++#include "api/api_common.h"
++#include "api/api_send_progress.h"
++#include "api/api_sending.h"
++#include "apiwrap.h"
++#include "base/timer.h"
++#include "data/data_document.h"
++#include "data/data_media_types.h"
++#include "data/data_peer.h"
++#include "data/data_thread.h"
++#include "history/history.h"
++#include "history/history_item.h"
++#include "inline_bots/bot_attach_web_view.h"
++#include "main/main_session.h"
++#include "ui/toast/toast.h"
++#include "ui/widgets/popup_menu.h"
++#include "window/window_peer_menu.h"
++#include "window/window_session_controller.h"
++#include "styles/style_menu_icons.h"
++
++namespace AyuPersonal {
++namespace {
++
++int ForcedProgressCount = 0;
++
++// Исчезающее сообщение: откроется один раз.
++constexpr auto kViewOnceTtl = crl::time(0x7FFFFFFF);
++
++// «Записывает…» обновляется у собеседника каждые ~5 секунд.
++constexpr auto kProgressRepeat = crl::time(4000);
++
++void SendOwnMedia(
++		not_null<Main::Session*> session,
++		not_null<DocumentData*> document,
++		not_null<History*> history,
++		bool viewOnce) {
++	const auto type = document->isVideoMessage()
++		? Api::SendProgressType::RecordRound
++		: Api::SendProgressType::RecordVoice;
++
++	// Сколько показывать «записывает…»: длительность записи, от 2 до 60 секунд.
++	const auto duration = std::clamp(
++		document->duration(),
++		crl::time(2000),
++		crl::time(60000));
++
++	++ForcedProgressCount;
++	auto &progress = session->sendProgressManager();
++	progress.update(history, type);
++
++	const auto repeat = std::make_shared<base::Timer>();
++	repeat->setCallback([=] {
++		session->sendProgressManager().update(history, type);
++	});
++	repeat->callEach(kProgressRepeat);
++
++	const auto finish = std::make_shared<base::Timer>();
++	finish->setCallback([=]() mutable {
++		repeat->cancel();
++		session->sendProgressManager().cancel(history, type);
++		--ForcedProgressCount;
++
++		auto options = Api::SendOptions();
++		if (viewOnce) {
++			options.ttlSeconds = kViewOnceTtl;
++		}
++		auto action = Api::SendAction(history, options);
++		action.clearDraft = false;
++		Api::SendExistingDocument(
++			Api::MessageToSend(std::move(action)),
++			document);
++		finish->cancel();
++	});
++	finish->callOnce(duration);
++
++	// Таймеры живут до отправки.
++	session->lifetime().add([repeat, finish] {});
++}
++
++} // namespace
++
++bool forceSendProgress() {
++	return ForcedProgressCount > 0;
++}
++
++void AddResendOwnMediaActions(
++		not_null<Ui::PopupMenu*> menu,
++		not_null<Window::SessionController*> controller,
++		HistoryItem *item) {
++	if (!item
++		|| !item->out()
++		|| !item->isHistoryEntry()
++		|| item->isService()
++		|| item->isLocal()
++		|| item->id <= 0
++		|| !item->allowsForward()) {
++		return;
++	}
++	const auto media = item->media();
++	const auto document = media ? media->document() : nullptr;
++	if (!document
++		|| !(document->isVideoMessage() || document->isVoiceMessage())
++		|| media->ttlSeconds()) {
++		return;
++	}
++	const auto session = &item->history()->session();
++
++	const auto choose = [=](bool viewOnce) {
++		const auto types = viewOnce
++			? InlineBots::PeerTypes(InlineBots::PeerType::User)
++			: InlineBots::PeerTypes(0);
++		Window::ShowChooseRecipientBox(
++			controller,
++			[=](not_null<Data::Thread*> thread) {
++				const auto history = thread->owningHistory();
++				if (viewOnce
++					&& (!history->peer->isUser()
++						|| history->peer->isSelf())) {
++					controller->showToast(
++						u"Исчезающие голосовые и кружки можно отправить только в личку"_q);
++					return false;
++				}
++				SendOwnMedia(session, document, history, viewOnce);
++				controller->showToast(viewOnce
++					? u"Собеседник видит, что вы записываете. Сообщение уйдёт исчезающим"_q
++					: u"Собеседник видит, что вы записываете. Сообщение уйдёт без «Переслано от»"_q);
++				return true;
++			},
++			nullptr,
++			nullptr,
++			types);
++	};
++
++	menu->addAction(
++		document->isVideoMessage()
++			? u"Отправить как новый кружок"_q
++			: u"Отправить как новое голосовое"_q,
++		[=] { choose(false); },
++		&st::menuIconForward);
++	menu->addAction(
++		u"Отправить исчезающим"_q,
++		[=] { choose(true); },
++		&st::menuIconTTL);
++}
++
++} // namespace AyuPersonal
+diff --git a/Telegram/SourceFiles/ayu/features/personal/ayu_personal.h b/Telegram/SourceFiles/ayu/features/personal/ayu_personal.h
+new file mode 100644
+index 0000000..b285b56
+--- /dev/null
++++ b/Telegram/SourceFiles/ayu/features/personal/ayu_personal.h
+@@ -0,0 +1,26 @@
++// Личная сборка: функции, перенесённые с iPhone-версии.
++#pragma once
++
++class HistoryItem;
++
++namespace Ui {
++class PopupMenu;
++} // namespace Ui
++
++namespace Window {
++class SessionController;
++} // namespace Window
++
++namespace AyuPersonal {
++
++// Пока идёт «записывает…» перед отправкой своего кружка/голосового,
++// статус показывается даже в режиме призрака.
++[[nodiscard]] bool forceSendProgress();
++
++// «Отправить как новое» и «Отправить исчезающим» для своих голосовых и кружков.
++void AddResendOwnMediaActions(
++	not_null<Ui::PopupMenu*> menu,
++	not_null<Window::SessionController*> controller,
++	HistoryItem *item);
++
++} // namespace AyuPersonal
+diff --git a/Telegram/SourceFiles/history/history_inner_widget.cpp b/Telegram/SourceFiles/history/history_inner_widget.cpp
+index d045aee..c1c5dd4 100644
+--- a/Telegram/SourceFiles/history/history_inner_widget.cpp
++++ b/Telegram/SourceFiles/history/history_inner_widget.cpp
+@@ -145,6 +145,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include <QtCore/QMimeData>
+ 
+ // AyuGram includes
++#include "ayu/features/personal/ayu_personal.h"
+ #include "ayu/ayu_settings.h"
+ #include "ayu/features/filters/filters_cache_controller.h"
+ #include "ayu/ui/context_menu/context_menu.h"
+@@ -3221,6 +3222,7 @@ void HistoryInner::showContextMenu(QContextMenuEvent *e, bool showFromTouch) {
+ 		AyuUi::AddHideMessageAction(_menu, item);
+ 		AyuUi::AddUserMessagesAction(_menu, item);
+ 		AyuUi::AddRepeatMessageAction(_menu, item, HistoryView::Context::History);
++		AyuPersonal::AddResendOwnMediaActions(_menu, controller, item);
+ 		AyuUi::AddMessageDetailsAction(_menu, item);
+ 	};
+ 	const auto addPhotoActions = [&](not_null<PhotoData*> photo, HistoryItem *item) {
