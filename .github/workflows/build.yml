@@ -1,0 +1,54 @@
+name: Собрать IPA
+
+on:
+  workflow_dispatch:
+  # Автоповтор каждые 3 часа, пока не появится машина с Xcode 27.
+  schedule:
+    - cron: '17 */3 * * *'
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+
+    steps:
+      - name: Проверить секреты
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: |
+          if [ -z "$TG_API_ID" ] || [ -z "$TG_API_HASH" ]; then
+            echo "::error::Нет секретов TG_API_ID и TG_API_HASH (Settings → Secrets and variables → Actions)"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Восстановить кэш сборки
+        uses: actions/cache/restore@v4
+        with:
+          path: /Users/Shared/bazel-cache
+          key: bazel-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            bazel-
+
+      - name: Собрать (ci.sh)
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: bash ci.sh
+
+      - name: Сохранить кэш сборки
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /Users/Shared/bazel-cache
+          key: bazel-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Выложить IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: AyuPersonal-ipa
+          path: /Users/Shared/artifacts/Telegram.ipa
+          retention-days: 30
+          compression-level: 0
